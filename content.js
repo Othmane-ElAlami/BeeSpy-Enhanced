@@ -55,6 +55,9 @@
   const PANEL_MIN_HEIGHT = 160;
   const PANEL_MODES = ["floating", "docked", "compact"];
   const PANEL_TABS = ["queue", "rules", "history", "fields"];
+  const APP_VERSION = "1.1.1";
+  const ACTION_FLASH_MS = 850;
+  const VOTE_REPORTED = "reported";
 
   const DEFAULT_FILTERS = {
     voted: false,
@@ -142,12 +145,92 @@
     }
   }
 
+  function _personId(value) {
+    if (value === null || value === undefined) return "";
+    if (!["string", "number", "bigint"].includes(typeof value)) return "";
+    return String(value).trim();
+  }
+
+  function _voteValue(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : value;
+  }
+
+  function _truthyFlag(value) {
+    return value === true || value === 1 || value === "1" || value === "true";
+  }
+
+  function _isPhotoVerified(user = {}) {
+    const status =
+      user.verification_status ??
+      user.verificationStatus ??
+      user.photo_verification_status ??
+      user.photoVerificationStatus;
+    const numericStatus = Number(status);
+    if (Number.isFinite(numericStatus)) return numericStatus > 1;
+
+    const text = [
+      status,
+      user.verification_status_name,
+      user.verificationStatusName,
+      user.verification_status_text,
+      user.verificationStatusText,
+      user.photo_verification_status_name,
+      user.photoVerificationStatusName,
+    ]
+      .map((value) => String(value || "").toLowerCase())
+      .join(" ");
+
+    if (
+      /\b(unverified|not verified|not_verified|pending|none|failed|rejected)\b/.test(
+        text,
+      )
+    )
+      return false;
+    if (
+      /\b(verified|photo verified|photo_verified|approved|success)\b/.test(text)
+    )
+      return true;
+
+    const directFlags = [
+      user.is_verified,
+      user.isVerified,
+      user.verified,
+      user.photo_verified,
+      user.photoVerified,
+      user.is_photo_verified,
+      user.isPhotoVerified,
+    ];
+    return directFlags.some(_truthyFlag);
+  }
+
+  function _messageBodies(message) {
+    if (Array.isArray(message?.body)) return message.body;
+    return message?.body ? [message.body] : [];
+  }
+
+  function _samePersonId(a, b) {
+    return _personId(a) === _personId(b);
+  }
+
+  function _uniquePersonIds(items) {
+    const seen = new Set();
+    return items.filter((item) => {
+      const id = _personId(item?.person_id);
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+
   function _normalizeHistory(items) {
     return (Array.isArray(items) ? items : []).map((item, idx) => ({
       ...item,
+      userId: _personId(item.userId),
+      vote: _voteValue(item.vote),
       id:
         item.id ||
-        `${item.userId || "unknown"}-${item.at || Date.now()}-${idx}`,
+        `${_personId(item.userId) || "unknown"}-${item.at || Date.now()}-${idx}`,
     }));
   }
 
@@ -204,6 +287,7 @@
   let quotaRemaining = null; // real server-side likes remaining
   let quotaMax = null; // highest quota seen = daily total
   let shortcutsAttached = false;
+  const removalTimers = new Map();
   const diagnostics = {
     apiSeen: false,
     lastApiAt: null,
@@ -222,9 +306,10 @@
   const _origParse = JSON.parse;
   JSON.parse = function (text, ...args) {
     const r = _origParse.call(this, text, ...args);
-    const body0 = r?.body?.[0];
     // Capture real quota before spoofing, then spoof so the blocker never fires
-    const quota = r?.body?.[0]?.client_encounters?.quota;
+    const quota = _messageBodies(r)
+      .map((item) => item?.client_encounters?.quota)
+      .find((value) => value && typeof value.yes_votes_quota === "number");
     if (quota && typeof quota.yes_votes_quota === "number") {
       quotaRemaining = quota.yes_votes_quota;
       if (quotaMax === null || quotaRemaining > quotaMax)
@@ -292,25 +377,139 @@
     try {
       if (typeof body !== "string") return;
       const req = JSON.parse(body);
-      if (req?.body?.[0]?.message_type !== 80) return;
-      const v = req.body[0]?.server_encounters_vote;
-      if (!v?.person_id) return;
-      const p = store.get(v.person_id);
-      if (p) p.myVote = v.vote;
-      _addHistory(p, v);
-      diagnostics.lastVoteAt = Date.now();
-      diagnostics.lastVoteLabel = _voteLabel(v.vote);
-      if (v.vote === 2 && quotaRemaining !== null && quotaRemaining > 0)
-        quotaRemaining--;
-      const idx = order.indexOf(v.person_id);
-      if (idx !== -1) order.splice(idx, 1);
+      const votes = _outgoingVotes(req);
+      const removals = _outgoingRemovals(req);
+      const removalIds = new Set(removals.map((item) => item.person_id));
+      const swipeVotes = votes.filter(
+        (vote) => !removalIds.has(_personId(vote.person_id)),
+      );
+      if (!swipeVotes.length && !removals.length) return;
+      swipeVotes.forEach(_recordOutgoingVote);
+      removals.forEach(_recordProfileRemoval);
       renderPanel();
     } catch (_) {}
   }
 
+  function _outgoingVotes(req) {
+    return _messageBodies(req)
+      .map((item) => item?.server_encounters_vote)
+      .filter((vote) => _personId(vote?.person_id));
+  }
+
+  function _outgoingRemovals(req) {
+    const removals = [];
+    _messageBodies(req).forEach((body) =>
+      _collectRemovalActions(body, [], removals),
+    );
+    return _uniquePersonIds(removals);
+  }
+
+  function _collectRemovalActions(value, path, removals) {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      value.forEach((item) => _collectRemovalActions(item, path, removals));
+      return;
+    }
+
+    const keys = Object.keys(value);
+    const haystack = [...path, ...keys].join("_").toLowerCase();
+    if (/(report|complain|complaint|abuse|block|hide|unmatch)/.test(haystack)) {
+      _removalPersonIds(value).forEach((personId) => {
+        removals.push({ person_id: personId });
+      });
+    }
+
+    keys.forEach((key) =>
+      _collectRemovalActions(value[key], [...path, key], removals),
+    );
+  }
+
+  function _removalPersonIds(value) {
+    const keys = [
+      "person_id",
+      "user_id",
+      "target_user_id",
+      "target_person_id",
+      "reported_person_id",
+      "reported_user_id",
+      "blocked_person_id",
+      "blocked_user_id",
+      "block_user_id",
+      "hidden_user_id",
+      "hide_user_id",
+      "hidden_person_id",
+      "hide_person_id",
+      "user_ids",
+      "person_ids",
+      "uid",
+    ];
+    const ids = [];
+    for (const key of keys) {
+      const raw = value?.[key];
+      const values = Array.isArray(raw) ? raw : [raw];
+      values.forEach((candidate) => {
+        const id = _personId(candidate);
+        if (id) ids.push(id);
+      });
+    }
+    return ids;
+  }
+
+  function _recordOutgoingVote(vote) {
+    const personId = _personId(vote.person_id);
+    const voteValue = _voteValue(vote.vote);
+    const normalizedVote = { ...vote, person_id: personId, vote: voteValue };
+    const p = _storedProfile(personId);
+    if (p) p.myVote = voteValue;
+    _addHistory(p, normalizedVote);
+    diagnostics.lastVoteAt = Date.now();
+    diagnostics.lastVoteLabel = _voteLabel(voteValue);
+    if (voteValue === 2 && quotaRemaining !== null && quotaRemaining > 0)
+      quotaRemaining--;
+    _flashThenRemoveFromQueue(personId);
+  }
+
+  function _recordProfileRemoval(removal) {
+    const personId = _personId(removal.person_id);
+    const p = _storedProfile(personId);
+    if (!p) return;
+    p.myVote = VOTE_REPORTED;
+    _addHistory(p, { person_id: personId, vote: VOTE_REPORTED });
+    diagnostics.lastVoteAt = Date.now();
+    diagnostics.lastVoteLabel = _voteLabel(VOTE_REPORTED);
+    _flashThenRemoveFromQueue(personId);
+  }
+
+  function _flashThenRemoveFromQueue(personId) {
+    const id = _personId(personId);
+    if (!id) return;
+    const existingTimer = removalTimers.get(id);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = window.setTimeout(() => {
+      removalTimers.delete(id);
+      _removeFromQueue(id);
+      renderPanel();
+    }, ACTION_FLASH_MS);
+    removalTimers.set(id, timer);
+  }
+
+  function _removeFromQueue(personId) {
+    const id = _personId(personId);
+    const timer = removalTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      removalTimers.delete(id);
+    }
+    const idx = order.findIndex((orderId) => _samePersonId(orderId, id));
+    if (idx !== -1) order.splice(idx, 1);
+  }
+
   function _interceptIncoming(res) {
-    const results = res?.body?.[0]?.client_encounters?.results;
-    if (!Array.isArray(results)) return;
+    const results = _messageBodies(res).flatMap((item) => {
+      const batch = item?.client_encounters?.results;
+      return Array.isArray(batch) ? batch : [];
+    });
+    if (!results.length) return;
     diagnostics.lastError = "";
     diagnostics.lastBatchAt = Date.now();
     diagnostics.lastBatchCount = results.length;
@@ -319,6 +518,25 @@
     // _parseResult deduplicates via order.includes() check.
     results.forEach(_parseResult);
     if (order.length > 0) renderPanel();
+  }
+
+  function _storedProfile(personId) {
+    const id = _personId(personId);
+    if (store.has(id)) return store.get(id);
+    const existingKey = Array.from(store.keys()).find((key) =>
+      _samePersonId(key, id),
+    );
+    if (existingKey === undefined) return null;
+    const profile = store.get(existingKey);
+    if (existingKey !== id && profile) {
+      store.delete(existingKey);
+      profile.userId = id;
+      store.set(id, profile);
+      order.forEach((value, index) => {
+        if (_samePersonId(value, id)) order[index] = id;
+      });
+    }
+    return profile || null;
   }
 
   // ── Profile parsing ───────────────────────────────────────────────────────
@@ -373,11 +591,12 @@
 
   function _parseResult(result) {
     const u = result?.user;
-    if (!u?.user_id) return;
+    const userId = _personId(u?.user_id);
+    if (!userId) return;
 
-    const prev = store.get(u.user_id);
-    const hasUserVoted = result.has_user_voted === true;
-    const myVote = prev?.myVote || u.my_vote || 0;
+    const prev = _storedProfile(userId);
+    const hasUserVoted = _truthyFlag(result.has_user_voted);
+    const myVote = _voteValue(prev?.myVote ?? u.my_vote ?? 0);
 
     const f = {};
     const extras = [];
@@ -428,11 +647,11 @@
       .filter(Boolean)
       .join(" · ");
 
-    store.set(u.user_id, {
-      userId: u.user_id,
+    store.set(userId, {
+      userId,
       name: u.name || "?",
       age: u.age || "",
-      verified: u.verification_status === 1,
+      verified: _isPhotoVerified(u),
       hasUserVoted,
       myVote,
       photoCount: photos.length || fallbackPhotoCount,
@@ -466,11 +685,11 @@
       raw: _safeJsonClone(result),
     });
 
-    if (!order.includes(u.user_id)) order.push(u.user_id);
+    if (!order.some((id) => _samePersonId(id, userId))) order.push(userId);
   }
 
   function orderedProfiles() {
-    return order.map((id) => store.get(id)).filter(Boolean);
+    return order.map((id) => _storedProfile(id)).filter(Boolean);
   }
 
   function _stringifyProfileValue(value) {
@@ -667,7 +886,7 @@
 
   function _looksNonSmoker(value) {
     const text = String(value || "").toLowerCase();
-    return /\b(no|non|never|don't|do not)\b/.test(text);
+    return /\b(never|rarely)\b/.test(text);
   }
 
   function _preferenceIsActive() {
@@ -905,7 +1124,7 @@
   }
 
   function _queueIndex(p) {
-    const idx = order.indexOf(p.userId);
+    const idx = order.findIndex((id) => _samePersonId(id, p.userId));
     return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
   }
 
@@ -943,9 +1162,11 @@
   }
 
   function _voteLabel(v) {
-    if (v === 2) return "Liked";
-    if (v === 3) return "Passed";
-    if (v === 7) return "Super";
+    const vote = _voteValue(v);
+    if (vote === 2) return "Liked";
+    if (vote === 3) return "Passed";
+    if (vote === 7) return "Super";
+    if (vote === VOTE_REPORTED) return "Reported";
     return "Pending";
   }
 
@@ -975,12 +1196,12 @@
     const photos = Array.isArray(profile.photos) ? [...profile.photos] : [];
     if (!photos.length && profile.firstPhoto) photos.push(profile.firstPhoto);
     return {
-      userId: profile.userId || "",
+      userId: _personId(profile.userId),
       name: profile.name || "Unknown",
       age: profile.age || "",
-      verified: profile.verified === true,
-      hasUserVoted: profile.hasUserVoted === true,
-      myVote: profile.myVote || 0,
+      verified: _truthyFlag(profile.verified),
+      hasUserVoted: _truthyFlag(profile.hasUserVoted),
+      myVote: _voteValue(profile.myVote ?? 0),
       photoCount: profile.photoCount || photos.length || 0,
       photos,
       firstPhoto: profile.firstPhoto || photos[0] || "",
@@ -1032,14 +1253,16 @@
   }
 
   function _addHistory(profile, vote) {
+    const personId = _personId(vote.person_id);
+    const voteValue = _voteValue(vote.vote);
     const snapshot = _historyProfileSnapshot(profile);
     const item = {
-      id: `${vote.person_id}-${Date.now()}`,
-      userId: vote.person_id,
+      id: `${personId}-${Date.now()}`,
+      userId: personId,
       name: snapshot.name,
       age: snapshot.age,
-      vote: vote.vote,
-      voteLabel: _voteLabel(vote.vote),
+      vote: voteValue,
+      voteLabel: _voteLabel(voteValue),
       hasUserVoted: snapshot.hasUserVoted,
       verified: snapshot.verified,
       gender: snapshot.gender,
@@ -1110,10 +1333,17 @@
   }
 
   function myVoteBadge(v) {
-    if (v === 2) return ["bi-badge--yes", "👍 Liked"];
-    if (v === 3) return ["bi-badge--no", "👎 Passed"];
-    if (v === 7) return ["bi-badge--super", "⚡ Super"];
+    const vote = _voteValue(v);
+    if (vote === 2) return ["bi-badge--yes", "👍 Liked"];
+    if (vote === 3) return ["bi-badge--no", "👎 Passed"];
+    if (vote === 7) return ["bi-badge--super", "⚡ Super"];
+    if (vote === VOTE_REPORTED) return ["bi-badge--report", "🚩 Reported"];
     return ["bi-badge--none", "⏳ Pending"];
+  }
+
+  function _isActionVote(v) {
+    const vote = _voteValue(v);
+    return vote === 2 || vote === 3 || vote === 7 || vote === VOTE_REPORTED;
   }
 
   function _ruleTags(meta) {
@@ -1148,7 +1378,7 @@
     const hasVotedCls = p.hasUserVoted
       ? "bi-badge--voted"
       : "bi-badge--not-voted";
-    const hasVotedTxt = p.hasUserVoted ? "✓ Voted" : "○ Not voted";
+    const hasVotedTxt = p.hasUserVoted ? "✓ They voted" : "○ No vote yet";
 
     return `<div class="bi-card-header" role="button" tabindex="0" aria-expanded="false">
       <div class="bi-avatar-wrap">
@@ -1237,6 +1467,7 @@
     const classes = [
       "bi-card",
       i === 0 ? "bi-card--active" : "",
+      _isActionVote(p.myVote) ? "bi-card--action-flash" : "",
       meta.isFit ? "bi-card--fit" : "",
       meta.dealbreakers.length ? "bi-card--bad" : "",
       meta.warnings.length ? "bi-card--warn" : "",
@@ -1293,6 +1524,7 @@
                   stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           BeeSpy
+          <span class="bi-version" id="bi-local-version">v${APP_VERSION}</span>
         </span>
         <div class="bi-header-actions">
           <a class="bi-update-badge" id="bi-update-badge" hidden
@@ -1376,7 +1608,7 @@
           <input type="checkbox" id="bi-pref-verified"><span>Prefer verified</span>
         </label>
         <label class="bi-check" title="Dealbreaker: marks smoking profiles as not fit">
-          <input type="checkbox" id="bi-pref-no-smoking"><span>Block smoking</span>
+          <input type="checkbox" id="bi-pref-no-smoking"><span>No smoking</span>
         </label>
         <label class="bi-field" title="Minimum score required for the Fit filter and Best fit sorting">
           <span>Min fit %</span>
@@ -1435,11 +1667,11 @@
           <input type="text" id="bi-pref-education" placeholder="Graduate, School">
         </label>
         <label class="bi-field bi-field--full">
-          <span>Must mention</span>
+          <span>Positive words</span>
           <input type="text" id="bi-pref-include-text" placeholder="Music, Hiking">
         </label>
         <label class="bi-field bi-field--full">
-          <span>Block words</span>
+          <span>Negative words</span>
           <input type="text" id="bi-pref-exclude-text" placeholder="Smoking, Crypto">
         </label>
       </section>
@@ -2301,6 +2533,9 @@
     if (e.source !== window || e.data?.type !== "__beespy_version__") return;
     const { local, remote, iconUrl } = e.data;
     _log("version received: local =", local, "remote =", remote);
+
+    const versionLabel = document.getElementById("bi-local-version");
+    if (versionLabel && local) versionLabel.textContent = `v${local}`;
 
     if (iconUrl) {
       const placeholder = document.getElementById("bi-logo-icon");

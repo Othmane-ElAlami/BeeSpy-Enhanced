@@ -170,6 +170,13 @@
   flex-shrink: 0;
 }
 
+.bi-version {
+  color: var(--text-3);
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
 .bi-ext-icon {
   width: 18px;
   height: 18px;
@@ -790,6 +797,19 @@
   border-color: rgba(239, 68, 68, 0.55);
 }
 
+.bi-card--action-flash {
+  animation: bi-action-flash 0.85s ease-out;
+}
+
+@keyframes bi-action-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.38), var(--shadow-act);
+  }
+  100% {
+    box-shadow: 0 0 0 12px rgba(249, 115, 22, 0), var(--shadow-card);
+  }
+}
+
 .bi-card-header {
   display: flex;
   align-items: center;
@@ -913,6 +933,7 @@
 .bi-badge--yes   { background: #dcfce7; color: #15803d; }
 .bi-badge--no    { background: #f1f5f9; color: #64748b; }
 .bi-badge--super { background: #fff7ed; color: #c2410c; }
+.bi-badge--report { background: #fee2e2; color: #b91c1c; }
 .bi-badge--none  { background: transparent; color: var(--text-3); border: 1px solid var(--border); }
 
 .bi-badge--voted     { background: #dcfce7; color: #15803d; }
@@ -959,6 +980,7 @@
 #bi-panel[data-theme="dark"] .bi-badge--voted     { background: rgba(21,128,61,0.2);    color: #4ade80; }
 #bi-panel[data-theme="dark"] .bi-badge--no        { background: rgba(100,116,139,0.15); color: #94a3b8; }
 #bi-panel[data-theme="dark"] .bi-badge--super     { background: rgba(194,65,12,0.2);    color: #fb923c; }
+#bi-panel[data-theme="dark"] .bi-badge--report    { background: rgba(185,28,28,0.22);    color: #f87171; }
 #bi-panel[data-theme="dark"] .bi-badge--none,
 #bi-panel[data-theme="dark"] .bi-badge--not-voted { border-color: rgba(255,255,255,0.1); color: var(--text-3); }
 #bi-panel[data-theme="dark"] .bi-rule-tag--bad { background: rgba(185,28,28,0.22); color: #fca5a5; }
