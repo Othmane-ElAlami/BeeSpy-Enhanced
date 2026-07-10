@@ -1,74 +1,130 @@
 <div align="center">
 
-<img src="icons/icon128.png" width="72" alt="BeeSpy icon" />
+<img src="icons/icon128.png" width="72" alt="BeeSpy Enhanced icon" />
 
-# BeeSpy
+# BeeSpy Enhanced
 
-**See what the app hides. Swipe smarter.**
+**See more of the Bumble Web queue, keep a richer history, and filter profiles with your own rules.**
 
-A lightweight Chrome extension that surfaces real-time profile data directly from Bumble's server — displayed in a clean floating panel while you swipe.
-
-<br/>
-
-![BeeSpy panel screenshot](docs/preview.png)
+BeeSpy Enhanced is a Chromium-based browser extension for Bumble Web. It works in Chrome, Edge, and most Chromium browsers that support unpacked Manifest V3 extensions.
 
 <br/>
 
-[![Chrome Extension](https://img.shields.io/badge/Chrome-Extension-yellow?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
+[![Chromium Extension](https://img.shields.io/badge/Chromium-Extension-yellow?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/)
+[![Microsoft Edge](https://img.shields.io/badge/Edge-Compatible-0078D7?logo=microsoftedge&logoColor=white)](https://learn.microsoft.com/en-us/microsoft-edge/extensions-chromium/)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-blue)](https://developer.chrome.com/docs/extensions/mv3/intro/)
-[![Made by Seadox](https://img.shields.io/badge/made%20by-Seadox-ff6500)](https://github.com/seadox)
-
-[![GitHub release](https://img.shields.io/github/v/release/Seadox/BeeSpy?color=brightgreen&logo=github)](https://github.com/Seadox/BeeSpy/releases/latest)
-[![Release date](https://img.shields.io/github/release-date/Seadox/BeeSpy?color=blue)](https://github.com/Seadox/BeeSpy/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/Seadox/BeeSpy/total?color=orange)](https://github.com/Seadox/BeeSpy/releases)
+[![Install from Source](https://img.shields.io/badge/Install-Clone-ff6500?logo=github&logoColor=white)](https://github.com/Othmane-ElAlami/BeeSpy-Enhanced)
 
 </div>
 
 ---
 
+## Enhanced vs Original
+
+This version keeps the original Bumble Web queue visibility idea and adds the features we built on top of it:
+
+| Area | BeeSpy Enhanced adds |
+|---|---|
+| **Browser support** | README and install flow now target Chromium browsers, including Chrome, Edge, Brave, Opera, and Vivaldi. |
+| **Source install** | Clone the repository and load it unpacked so you work directly from the source. |
+| **Tabbed UI** | Dedicated `Queue`, `Rules`, `History`, and `Fields` tabs so each feature has its own space. |
+| **Queue controls** | Search, filter chips, and sorting by queue order, voted first, verified first, best fit, nearest, photos, or name. |
+| **Preference rules** | Fit scoring for voted, verified, age, distance, photo count, location, height, intent, drinking, smoking, kids, exercise, education, required keywords, and blocked words. |
+| **Persistent history** | Swipe history is saved in extension storage and remains until you delete records or clear extension data. |
+| **Rich history records** | History stores parsed profile details, raw payload data where available, photo URLs, vote labels, timestamps, and per-record delete controls. |
+| **Photos** | Profile cards include a gallery. Thumbnails switch the in-card preview, and the larger preview opens the full-size image. |
+| **Full-size display** | Profile images use contained sizing so clicked/expanded previews preserve the photo ratio instead of forcing aggressive crops. |
+| **Interests and prompts** | Captures interests, hobbies, badges, and numeric Bumble prompt answers instead of treating prompt IDs as unknown fields. |
+| **Location and distance** | Promotes Bumble's `location` field into the profile, parses distance from mixed location strings, and uses it for nearest sorting and distance rules. |
+| **More profile fields** | Adds gender, occupation, religion, education aliases, star-sign aliases, and other lifestyle fields when Bumble Web sends them. |
+| **Field discovery** | Unknown payload fields are listed in `Fields` with sample values, while known prompt fields stay out of the unknown list. |
+| **Compact long text** | Bio and prompt answers are shown as compact expandable blocks instead of oversized row entries. |
+| **Privacy mode** | Blur names, profile details, photos, history, rule tags, and field samples for screen sharing. |
+| **Panel modes** | Floating, docked, and compact modes are available from the header. |
+| **Diagnostics** | Footer status shows capture, API, swipe, parse-error, history-storage, queue, and like-quota state. |
+| **Keyboard shortcuts** | Quick controls for collapse, privacy, panel mode, history, rules, fields, search focus, and returning to Queue. |
+| **Cleaner repo** | The unused preview asset and old credit text were removed. Update checks point to this repository. |
+
+---
+
 ## What It Shows
 
-Every profile loaded into your swipe queue is displayed in a live stack — not just the current card, but all upcoming profiles the app has already fetched.
+Every profile loaded into your Bumble Web swipe queue is displayed in a live stack, not just the current card.
 
 | Field | Description |
 |---|---|
 | **Name, age, verification** | Instantly visible on each card |
 | **Voted status** | Whether this person has already voted on your profile |
-| **Your vote** | Like / Pass / Super — shown the moment you swipe |
-| **Looking for** | Relationship, hookup, friends, etc. |
-| **Height, drinking, smoking, kids** | All lifestyle fields |
-| **Exercise, star sign, politics, education** | Additional lifestyle data |
-| **About me** | Their bio text |
-| **Open-ended answers** | Any question prompts they've answered |
-| **Photo count** | Number of photos on their profile |
-| **Distance** | How far away they are (pre-formatted by the server) |
+| **Your vote** | Like / Pass / Super, shown as soon as you swipe |
+| **Looking for** | Relationship intent or other Bumble-provided intent text |
+| **Interests** | Interests, hobbies, passions, favorites, or badges when Bumble sends them |
+| **Location / distance** | Bumble location text and parsed distance when present |
+| **Gender, height, drinking, smoking, kids** | Lifestyle fields |
+| **Exercise, star sign, politics, religion, education** | Additional profile details |
+| **Occupation** | Work field when Bumble sends it |
+| **About me** | Bio text, shown compactly with expand/collapse |
+| **Prompt answers** | Bumble prompt questions and answers, including numeric prompt IDs |
+| **Photo count + gallery** | Photo count plus preview thumbnails and larger contained image preview |
+| **Like quota** | Remaining likes with a progress bar and low-quota warning |
+| **Unknown fields** | Any unclassified Bumble payload fields in the `Fields` tab |
 
-Profiles are removed from the stack the instant you swipe, keeping the queue perfectly in sync.
+Profiles are removed from the stack the instant you swipe, keeping the queue in sync with Bumble Web.
 
 ---
 
-## Unlocked Features
+## Rules and Fit Score
 
-BeeSpy silently patches Bumble's response data to remove several paywalls:
+Open the `Rules` tab to decide what counts as a better fit. Rules contribute to the `Fit N%` tag shown on profile cards and to the `Best fit` sort/filter.
 
-| Feature | What it does |
+| Rule type | Examples |
 |---|---|
-| **Backtrack / undo** | Re-enables the undo-last-swipe button (normally a Premium feature) |
-| **Premium flag** | Enables the Premium feature flag so Premium-gated UI is accessible |
+| **Soft preferences** | Prefer profiles that already voted on you, are verified, match intent, mention keywords, or match lifestyle text |
+| **Numeric rules** | Age range, max distance, minimum photos, min/max height |
+| **Location rules** | Match city/region text such as `Casablanca, Rabat` |
+| **Lifestyle rules** | Drinking, smoking, kids, exercise, and education text |
+| **Dealbreakers** | Block smoking profiles or profiles containing blocked words |
 
-These patches are applied locally via a `JSON.parse` intercept — no requests are modified on the wire.
+Comma-separated text rules match any listed term.
+
+---
+
+## History
+
+History is designed as a long-term archive:
+
+- Records are saved in `chrome.storage.local` with `unlimitedStorage`.
+- Records remain until you delete them, clear extension storage, or uninstall the extension.
+- Each swipe stores the profile snapshot, vote, timestamp, parsed fields, raw payload data where available, and photo URLs.
+- Individual records can be deleted, or the full history can be cleared.
+
+Photo data is stored as Bumble-provided URLs/templates, not image binaries. If Bumble invalidates an image URL later, metadata remains but that image may stop loading.
 
 ---
 
 ## Installation
 
-> Requires Google Chrome with Developer Mode enabled.
+> Requires a Chromium-based browser with extension developer mode enabled, such as Chrome, Edge, Brave, Opera, or Vivaldi.
 
-1. [Download the latest release](../../releases) as a ZIP and extract it, or clone the repository
-2. Open Chrome and navigate to `chrome://extensions/`
-3. Enable **Developer mode** using the toggle in the top-right corner
-4. Click **Load unpacked** and select the extracted folder
-5. Navigate to Bumble and go to the swipe page
+1. Clone this repository:
+
+   ```bash
+   git clone https://github.com/Othmane-ElAlami/BeeSpy-Enhanced.git
+   ```
+
+2. Open your browser's extensions page:
+
+   | Browser | Extensions page |
+   |---|---|
+   | Chrome / Brave / Vivaldi | `chrome://extensions/` |
+   | Edge | `edge://extensions/` |
+   | Opera | `opera://extensions/` |
+
+3. Enable **Developer mode**.
+4. Click **Load unpacked**.
+5. Select the cloned `BeeSpy-Enhanced` folder.
+6. Navigate to Bumble Web and open the swipe page.
+
+When pulling future updates, refresh the unpacked extension from the same extensions page.
 
 ---
 
@@ -76,52 +132,76 @@ These patches are applied locally via a `JSON.parse` intercept — no requests a
 
 | Action | How |
 |---|---|
-| **Move the panel** | Click and drag the header bar |
-| **Resize the panel** | Drag the grip in the bottom-right corner |
-| **Collapse / expand** | Click the `−` / `+` button |
+| **Move the panel** | Drag the header bar |
+| **Resize the panel** | Drag the bottom-right grip |
+| **Collapse / expand** | Click the `-` / `+` button |
+| **Switch panel mode** | Click the layout icon to cycle floating, docked, and compact modes |
+| **Toggle privacy mode** | Click the crossed-eye icon |
 | **Toggle dark mode** | Click the sun / moon icon |
-| **Adjust font size** | Click `A−` or `A+` in the header |
-| **Expand a profile** | Click any card to see full details |
+| **Adjust font size** | Click `A-` or `A+` |
+| **Use feature tabs** | Switch between `Queue`, `Rules`, `History`, and `Fields` |
+| **Search the queue** | Open `Queue` and type in `Search` |
+| **Sort the queue** | Use queue, voted first, verified first, best fit, nearest, photos, or name |
+| **Filter the queue** | Use the `Voted`, `Verified`, and `Fit` chips |
+| **Set preference rules** | Open `Rules` and set fit score, age, distance, location, height, lifestyle, education, keyword, and dealbreaker settings |
+| **Inspect unknown fields** | Open `Fields` to review unclassified payload fields |
+| **View saved swipes** | Open `History`; inspect records, delete one, or clear all |
+| **Expand a profile** | Click a card header |
+| **Expand bio/prompts** | Click a compact prose block |
 
-All preferences (theme, font size, panel position, panel size) are saved automatically and restored on your next visit.
+Keyboard shortcuts:
 
-An **update badge** appears in the panel header when a newer version is available on GitHub. Click it to open the releases page.
+| Shortcut | Action |
+|---|---|
+| `Alt+B` | Collapse / expand |
+| `Alt+P` | Toggle privacy mode |
+| `Alt+M` | Switch panel mode |
+| `Alt+H` | Open / close history |
+| `Alt+R` | Open / close rules |
+| `Alt+U` | Open / close unknown fields |
+| `Alt+/` | Focus search |
+| `Esc` | Return to Queue when focused inside BeeSpy |
 
 ---
 
 ## How It Works
 
-Bumble's web app communicates with its backend via `XMLHttpRequest` to `/mwebapi.phtml` using the `badoo.bma.BadooMessage` RPC protocol.
+Bumble Web communicates with its backend through `XMLHttpRequest` calls to `/mwebapi.phtml` using the `badoo.bma.BadooMessage` RPC protocol.
 
-The extension wraps `XMLHttpRequest.prototype.open` and `.send` at the page's JavaScript level to read both outgoing votes and incoming profile batches before the app processes them.
+The extension runs `content.js` in the page's main world so it can wrap `XMLHttpRequest` and `JSON.parse` at the same JavaScript level as Bumble Web. It reads incoming encounter batches, outgoing vote requests, profile fields, quota fields, photos, and feature flags.
 
-**Incoming data** (message type `84`) carries a `has_user_voted` flag per profile — a field the app's internal parser silently drops. BeeSpy captures it directly from the raw response.
+It also runs isolated helper scripts for update checks and persistent history storage because those need extension APIs such as `chrome.runtime` and `chrome.storage.local`.
 
-**Outgoing votes** (message type `80`) are intercepted the moment you swipe, so the matching profile is removed from the panel queue immediately — no waiting for the next server round-trip.
-
-The extension runs in `"world": "MAIN"` (Manifest V3) so its XHR prototype patches share the same JavaScript context as the Bumble app itself.
+These changes are local to your browser session. Requests are not modified on the wire.
 
 ---
 
 ## Debug
 
-Open DevTools on your Bumble run:
+Open DevTools on Bumble Web:
 
 ```js
 // All profiles in queue order
 window.__beeSpy.orderedProfiles()
 
-// Raw profile store (Map: userId → profile object)
+// Profiles after current search, filters, and sort
+window.__beeSpy.visibleProfiles()
+
+// Unknown profile fields found in the loaded queue
+window.__beeSpy.discoveredFields()
+
+// Distance parsing details for the first queued profile
+window.__beeSpy.distanceDebug()
+
+// Raw profile store
 window.__beeSpy.store
 
-// Ordered userId array
-window.__beeSpy.order
+// Current controls and diagnostics
+window.__beeSpy.filters
+window.__beeSpy.preferences
+window.__beeSpy.history
+window.__beeSpy.diagnostics
+window.__beeSpy.privacyMode
+window.__beeSpy.panelMode
+window.__beeSpy.activeTab
 ```
-
----
-
-<div align="center">
-
-Created by **Seadox**
-
-</div>

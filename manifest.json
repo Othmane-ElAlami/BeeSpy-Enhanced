@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
   "name": "BeeSpy",
-  "version": "1.0.7",
+  "version": "1.1",
   "description": "See what Bumble hides. Swipe smarter.",
-  "permissions": [],
+  "permissions": ["storage", "unlimitedStorage"],
   "host_permissions": [
     "*://*.bumble.com/*",
     "*://bumble.com/*",
-    "https://raw.githubusercontent.com/seadox/beespy/*"
+    "https://raw.githubusercontent.com/Othmane-ElAlami/BeeSpy-Enhanced/*"
   ],
   "web_accessible_resources": [
     {
@@ -27,6 +27,11 @@
       "css":             ["styles.css"],
       "run_at":          "document_start",
       "world":           "MAIN"
+    },
+    {
+      "matches":         ["*://*.bumble.com/*", "*://bumble.com/*", "*://www.bumble.com/*"],
+      "js":              ["history-storage.js"],
+      "run_at":          "document_start"
     },
     {
       "matches":         ["*://*.bumble.com/*", "*://bumble.com/*", "*://www.bumble.com/*"],

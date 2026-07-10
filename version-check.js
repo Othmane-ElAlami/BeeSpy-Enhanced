@@ -13,7 +13,7 @@
   const iconUrl = chrome.runtime.getURL('icons/icon16.png');
   _log('version-check: local =', local);
 
-  fetch('https://raw.githubusercontent.com/seadox/beespy/main/manifest.json', { cache: 'no-store' })
+  fetch('https://raw.githubusercontent.com/Othmane-ElAlami/BeeSpy-Enhanced/master/manifest.json', { cache: 'no-store' })
     .then(r => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
