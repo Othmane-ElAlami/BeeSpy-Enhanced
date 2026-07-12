@@ -31,7 +31,6 @@
   const STORAGE_HEIGHT = "bi-height";
   const STORAGE_POS_LEFT = "bi-pos-left";
   const STORAGE_POS_TOP = "bi-pos-top";
-  const STORAGE_SORT = "bi-sort";
   const STORAGE_FILTERS = "bi-filters";
   const STORAGE_PREFS = "bi-preferences";
   const STORAGE_HISTORY = "bi-history";
@@ -39,12 +38,17 @@
   const STORAGE_MODE = "bi-panel-mode";
   const STORAGE_PRIVACY = "bi-privacy-mode";
   const STORAGE_TAB = "bi-active-tab";
+  const STORAGE_HISTORY_FILTERS = "bi-history-filters";
 
   const MSG_HISTORY_LOAD = "__beespy_history_load__";
   const MSG_HISTORY_LOADED = "__beespy_history_loaded__";
   const MSG_HISTORY_SAVE = "__beespy_history_save__";
   const MSG_HISTORY_SAVED = "__beespy_history_saved__";
   const MSG_HISTORY_ERROR = "__beespy_history_error__";
+  const MSG_EXPORT_REQUEST = "__beespy_export_request__";
+  const MSG_EXPORT_PROGRESS = "__beespy_export_progress__";
+  const MSG_EXPORT_DONE = "__beespy_export_done__";
+  const MSG_EXPORT_ERROR = "__beespy_export_error__";
 
   const FONT_MIN = 9;
   const FONT_MAX = 18;
@@ -55,7 +59,7 @@
   const PANEL_MIN_HEIGHT = 160;
   const PANEL_MODES = ["floating", "docked", "compact"];
   const PANEL_TABS = ["queue", "rules", "history", "fields"];
-  const APP_VERSION = "1.1.1";
+  const APP_VERSION = "1.2.2";
   const ACTION_FLASH_MS = 850;
   const VOTE_REPORTED = "reported";
 
@@ -63,6 +67,16 @@
     voted: false,
     verified: false,
     fit: false,
+  };
+
+  const DEFAULT_HISTORY_FILTERS = {
+    query: "",
+    vote: "all",
+    voted: false,
+    verified: false,
+    fit: false,
+    date: "all",
+    sort: "newest",
   };
 
   const DEFAULT_PREFS = {
@@ -273,10 +287,16 @@
     ),
   );
   let searchQuery = "";
-  let sortMode = localStorage.getItem(STORAGE_SORT) || "queue";
   let filters = _loadObject(localStorage, STORAGE_FILTERS, DEFAULT_FILTERS);
   let preferences = _loadObject(localStorage, STORAGE_PREFS, DEFAULT_PREFS);
   let history = _loadHistory();
+  let historyFilters = _loadObject(
+    localStorage,
+    STORAGE_HISTORY_FILTERS,
+    DEFAULT_HISTORY_FILTERS,
+  );
+  let selectedHistoryIds = new Set();
+  let exportInProgress = false;
   let panelMode = PANEL_MODES.includes(localStorage.getItem(STORAGE_MODE))
     ? localStorage.getItem(STORAGE_MODE)
     : "floating";
@@ -1128,37 +1148,8 @@
     return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
   }
 
-  function _compareProfiles(a, b) {
-    if (sortMode === "voted") {
-      const voted = Number(b.hasUserVoted) - Number(a.hasUserVoted);
-      if (voted) return voted;
-    } else if (sortMode === "verified") {
-      const verified = Number(b.verified) - Number(a.verified);
-      if (verified) return verified;
-    } else if (sortMode === "fit") {
-      const am = _profilePreferenceMeta(a);
-      const bm = _profilePreferenceMeta(b);
-      const breakers = am.dealbreakers.length - bm.dealbreakers.length;
-      if (breakers) return breakers;
-      const score = bm.score - am.score;
-      if (score) return score;
-    } else if (sortMode === "nearest") {
-      const ad = _profileDistanceKm(a);
-      const bd = _profileDistanceKm(b);
-      if (ad !== null || bd !== null)
-        return (ad ?? Infinity) - (bd ?? Infinity);
-    } else if (sortMode === "photos") {
-      const photos = (b.photoCount || 0) - (a.photoCount || 0);
-      if (photos) return photos;
-    } else if (sortMode === "name") {
-      const names = String(a.name || "").localeCompare(String(b.name || ""));
-      if (names) return names;
-    }
-    return _queueIndex(a) - _queueIndex(b);
-  }
-
   function visibleProfiles(allProfiles = orderedProfiles()) {
-    return allProfiles.filter(_matchesFilters).sort(_compareProfiles);
+    return allProfiles.filter(_matchesFilters);
   }
 
   function _voteLabel(v) {
@@ -1372,7 +1363,7 @@
   }
 
   // ── Card builders ─────────────────────────────────────────────────────────
-  function _buildCardHeader(p, i, meta) {
+  function _buildCardHeader(p, displayIndex, meta, isCurrent) {
     const imgUrl = p.firstPhoto ? _photoUrl(p.firstPhoto, "120x120") : null;
     const [mvCls, mvTxt] = myVoteBadge(p.myVote);
     const hasVotedCls = p.hasUserVoted
@@ -1385,9 +1376,9 @@
         ${
           imgUrl
             ? `<img class="bi-avatar" src="${imgUrl}" alt="${esc(p.name)}" loading="lazy">`
-            : `<div class="bi-avatar bi-avatar--placeholder">${i + 1}</div>`
+            : `<div class="bi-avatar bi-avatar--placeholder">${displayIndex + 1}</div>`
         }
-        ${i === 0 ? '<span class="bi-dot"></span>' : ""}
+        ${isCurrent ? '<span class="bi-dot"></span>' : ""}
       </div>
       <div class="bi-card-info">
         <div class="bi-card-name">
@@ -1464,9 +1455,13 @@
 
   function buildCard(p, i) {
     const meta = _profilePreferenceMeta(p);
+    const queueIndex = _queueIndex(p);
+    const isCurrent = queueIndex === 0;
+    const displayIndex =
+      queueIndex === Number.MAX_SAFE_INTEGER ? i : queueIndex;
     const classes = [
       "bi-card",
-      i === 0 ? "bi-card--active" : "",
+      isCurrent ? "bi-card--active" : "",
       _isActionVote(p.myVote) ? "bi-card--action-flash" : "",
       meta.isFit ? "bi-card--fit" : "",
       meta.dealbreakers.length ? "bi-card--bad" : "",
@@ -1475,7 +1470,7 @@
       .filter(Boolean)
       .join(" ");
     return `<div class="${classes}" data-uid="${esc(p.userId)}">
-      ${_buildCardHeader(p, i, meta)}
+      ${_buildCardHeader(p, displayIndex, meta, isCurrent)}
       ${_buildCardBody(p)}
     </div>`;
   }
@@ -1584,15 +1579,6 @@
       <section class="bi-tools" id="bi-tools">
         <div class="bi-search-row">
           <input class="bi-input" id="bi-search" type="search" placeholder="Search" autocomplete="off">
-          <select class="bi-select" id="bi-sort" aria-label="Sort profiles">
-            <option value="queue">Queue</option>
-            <option value="voted">Voted first</option>
-            <option value="verified">Verified first</option>
-            <option value="fit">Best fit</option>
-            <option value="nearest">Nearest</option>
-            <option value="photos">Photos</option>
-            <option value="name">Name</option>
-          </select>
         </div>
         <div class="bi-chip-row">
           <button class="bi-chip" id="bi-filter-voted" type="button" aria-pressed="false">Voted</button>
@@ -1610,7 +1596,7 @@
         <label class="bi-check" title="Dealbreaker: marks smoking profiles as not fit">
           <input type="checkbox" id="bi-pref-no-smoking"><span>No smoking</span>
         </label>
-        <label class="bi-field" title="Minimum score required for the Fit filter and Best fit sorting">
+        <label class="bi-field" title="Minimum score required for the Fit filter">
           <span>Min fit %</span>
           <input type="number" min="0" max="100" step="5" id="bi-pref-min-score" inputmode="numeric">
         </label>
@@ -1677,8 +1663,53 @@
       </section>
       <section class="bi-history-panel" id="bi-history-panel" hidden>
         <div class="bi-history-head">
-          <span>Recent swipes</span>
+          <span id="bi-history-summary">Recent swipes</span>
           <button class="bi-link-btn" id="bi-clear-history" type="button">Clear</button>
+        </div>
+        <div class="bi-history-controls">
+          <input class="bi-input" id="bi-history-search" type="search"
+                 placeholder="Search history" autocomplete="off">
+          <div class="bi-history-control-row">
+            <select class="bi-input bi-history-select" id="bi-history-vote" aria-label="Filter by vote">
+              <option value="all">All votes</option>
+              <option value="liked">Liked</option>
+              <option value="passed">Passed</option>
+              <option value="super">Super</option>
+              <option value="reported">Reported</option>
+            </select>
+            <select class="bi-input bi-history-select" id="bi-history-sort" aria-label="Sort history">
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="name">Name</option>
+              <option value="fit">Best fit</option>
+            </select>
+            <select class="bi-input bi-history-select" id="bi-history-date" aria-label="Filter by date">
+              <option value="all">All dates</option>
+              <option value="today">Today</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="90d">Last 90 days</option>
+            </select>
+          </div>
+          <div class="bi-chip-row bi-history-chip-row">
+            <button class="bi-chip" id="bi-history-filter-voted" type="button" aria-pressed="false">They voted</button>
+            <button class="bi-chip" id="bi-history-filter-verified" type="button" aria-pressed="false">Verified</button>
+            <button class="bi-chip" id="bi-history-filter-fit" type="button" aria-pressed="false">Fit</button>
+          </div>
+          <div class="bi-history-export-row">
+            <label class="bi-history-select-all">
+              <input type="checkbox" id="bi-history-select-all">
+              <span>Select shown</span>
+            </label>
+            <select class="bi-input bi-history-export-format" id="bi-history-export-format" aria-label="Export format">
+              <option value="zip">Complete ZIP + photos</option>
+              <option value="photos">Photos ZIP</option>
+              <option value="json">JSON metadata</option>
+              <option value="csv">CSV metadata</option>
+            </select>
+            <button class="bi-export-btn" id="bi-history-export" type="button">Export</button>
+          </div>
+          <div class="bi-export-status" id="bi-export-status" role="status" aria-live="polite"></div>
         </div>
         <div class="bi-history-list" id="bi-history-list"></div>
       </section>
@@ -1715,9 +1746,6 @@
   function _syncControlState(panel) {
     const search = panel.querySelector("#bi-search");
     if (search && search.value !== searchQuery) search.value = searchQuery;
-
-    const sort = panel.querySelector("#bi-sort");
-    if (sort && sort.value !== sortMode) sort.value = sortMode;
 
     _setChip(panel, "#bi-filter-voted", filters.voted === true);
     _setChip(panel, "#bi-filter-verified", filters.verified === true);
@@ -1806,8 +1834,13 @@
     ].filter(([, value]) => value);
     const promptRows = (profile.prompts || []).slice(0, 6).filter((e) => e.a);
     const extraRows = (profile.extras || []).slice(0, 4).filter((e) => e.a);
+    const fitMeta = _profilePreferenceMeta(profile);
+    const checked = selectedHistoryIds.has(item.id) ? " checked" : "";
 
     return `<article class="bi-history-item" data-history-id="${esc(item.id)}">
+      <label class="bi-history-picker" title="Select for export">
+        <input class="bi-history-checkbox" type="checkbox" data-history-id="${esc(item.id)}"${checked}>
+      </label>
       ${
         firstPhoto
           ? `<a class="bi-history-photo" href="${esc(_photoUrl(firstPhoto, "1600x2000"))}" target="_blank" rel="noopener">
@@ -1821,7 +1854,7 @@
           <button class="bi-link-btn bi-history-delete" type="button" data-history-id="${esc(item.id)}">Delete</button>
         </div>
         <div class="bi-history-name">${title}</div>
-        <div class="bi-history-meta">${meta}</div>
+        <div class="bi-history-meta">${meta}${fitMeta.active ? ` &middot; Fit ${fitMeta.score}%` : ""}</div>
         ${
           rows.length
             ? `<div class="bi-history-detail">
@@ -1871,6 +1904,143 @@
     </article>`;
   }
 
+  function _historyProfile(item = {}) {
+    return item.profile && typeof item.profile === "object"
+      ? item.profile
+      : item;
+  }
+
+  function _historySearchText(item = {}) {
+    return [
+      _profileSearchText(_historyProfile(item)),
+      item.voteLabel,
+      _voteLabel(item.vote),
+      new Date(Number(item.at || 0)).toLocaleString(),
+    ]
+      .join(" ")
+      .toLowerCase();
+  }
+
+  function _visibleHistory() {
+    const terms = String(historyFilters.query || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const expectedVote = {
+      liked: 2,
+      passed: 3,
+      super: 7,
+      reported: VOTE_REPORTED,
+    }[historyFilters.vote];
+    const dateCutoff = {
+      today: new Date().setHours(0, 0, 0, 0),
+      "7d": Date.now() - 7 * 86400000,
+      "30d": Date.now() - 30 * 86400000,
+      "90d": Date.now() - 90 * 86400000,
+    }[historyFilters.date];
+
+    const items = history.filter((item) => {
+      const profile = _historyProfile(item);
+      if (terms.length) {
+        const text = _historySearchText(item);
+        if (!terms.every((term) => text.includes(term))) return false;
+      }
+      if (
+        historyFilters.vote !== "all" &&
+        _voteValue(item.vote) !== expectedVote
+      )
+        return false;
+      if (historyFilters.voted && !profile.hasUserVoted && !item.hasUserVoted)
+        return false;
+      if (historyFilters.verified && !profile.verified && !item.verified)
+        return false;
+      if (historyFilters.fit && !_profilePreferenceMeta(profile).isFit)
+        return false;
+      if (dateCutoff && Number(item.at || 0) < dateCutoff) return false;
+      return true;
+    });
+
+    return items.sort((a, b) => {
+      if (historyFilters.sort === "oldest")
+        return Number(a.at || 0) - Number(b.at || 0);
+      if (historyFilters.sort === "name")
+        return String(_historyProfile(a).name || a.name || "").localeCompare(
+          String(_historyProfile(b).name || b.name || ""),
+        );
+      if (historyFilters.sort === "fit")
+        return (
+          _profilePreferenceMeta(_historyProfile(b)).score -
+          _profilePreferenceMeta(_historyProfile(a)).score
+        );
+      return Number(b.at || 0) - Number(a.at || 0);
+    });
+  }
+
+  function _saveHistoryFilters() {
+    _saveObject(localStorage, STORAGE_HISTORY_FILTERS, historyFilters);
+  }
+
+  function _exportItems() {
+    const visible = _visibleHistory();
+    if (!selectedHistoryIds.size) return visible;
+    return history.filter((item) => selectedHistoryIds.has(item.id));
+  }
+
+  function _startHistoryExport(panel) {
+    if (exportInProgress) return;
+    const items = _exportItems();
+    const status = panel.querySelector("#bi-export-status");
+    if (!items.length) {
+      if (status) status.textContent = "Nothing to export";
+      return;
+    }
+
+    const format = panel.querySelector("#bi-history-export-format")?.value || "zip";
+    const exportItems = items.map((item) => {
+      const profile = _historyProfile(item);
+      const photos = Array.from(
+        new Set(
+          [
+          ...(Array.isArray(profile.photos) ? profile.photos : []),
+          ...(Array.isArray(item.photos) ? item.photos : []),
+          profile.firstPhoto,
+          item.firstPhoto,
+          ]
+            .map((url) => _photoUrl(url, "1600x2000"))
+            .filter(Boolean),
+        ),
+      );
+      const clonedItem = _safeJsonClone(item) || {};
+      return {
+        ...clonedItem,
+        photos,
+        firstPhoto: photos[0] || "",
+        photoCount: photos.length,
+        fitScore: _profilePreferenceMeta(profile).score,
+        profile: {
+          ..._safeJsonClone(profile),
+          photos,
+          firstPhoto: photos[0] || "",
+          photoCount: photos.length,
+        },
+      };
+    });
+
+    exportInProgress = true;
+    const button = panel.querySelector("#bi-history-export");
+    if (button) button.disabled = true;
+    if (status)
+      status.textContent =
+        format === "zip" || format === "photos"
+          ? `Preparing ${items.length} profiles and their pictures…`
+          : `Preparing ${items.length} profiles…`;
+    window.postMessage(
+      { type: MSG_EXPORT_REQUEST, format, history: exportItems },
+      "*",
+    );
+  }
+
   function _renderHistoryPanel(panel) {
     const count = panel.querySelector("#bi-history-count");
     if (count) count.textContent = String(history.length);
@@ -1878,10 +2048,56 @@
     const list = panel.querySelector("#bi-history-list");
     if (!list) return;
 
+    const visible = _visibleHistory();
+    const summary = panel.querySelector("#bi-history-summary");
+    if (summary)
+      summary.textContent = `${visible.length} of ${history.length} swipes`;
+
+    const search = panel.querySelector("#bi-history-search");
+    if (search && search.value !== historyFilters.query)
+      search.value = historyFilters.query;
+    const vote = panel.querySelector("#bi-history-vote");
+    if (vote && vote.value !== historyFilters.vote)
+      vote.value = historyFilters.vote;
+    const sort = panel.querySelector("#bi-history-sort");
+    if (sort && sort.value !== historyFilters.sort)
+      sort.value = historyFilters.sort;
+    const date = panel.querySelector("#bi-history-date");
+    if (date && date.value !== historyFilters.date)
+      date.value = historyFilters.date;
+    _setChip(panel, "#bi-history-filter-voted", historyFilters.voted === true);
+    _setChip(
+      panel,
+      "#bi-history-filter-verified",
+      historyFilters.verified === true,
+    );
+    _setChip(panel, "#bi-history-filter-fit", historyFilters.fit === true);
+
+    const allVisibleSelected =
+      visible.length > 0 &&
+      visible.every((item) => selectedHistoryIds.has(item.id));
+    const selectAll = panel.querySelector("#bi-history-select-all");
+    if (selectAll) {
+      selectAll.checked = allVisibleSelected;
+      selectAll.indeterminate =
+        !allVisibleSelected && visible.some((item) => selectedHistoryIds.has(item.id));
+    }
+
+    const exportButton = panel.querySelector("#bi-history-export");
+    if (exportButton) {
+      const count = selectedHistoryIds.size || visible.length;
+      exportButton.textContent = selectedHistoryIds.size
+        ? `Export ${count} selected`
+        : `Export ${count}`;
+      exportButton.disabled = exportInProgress || count === 0;
+    }
+
     if (!history.length) {
       list.innerHTML = '<div class="bi-history-empty">No swipes yet</div>';
+    } else if (!visible.length) {
+      list.innerHTML = '<div class="bi-history-empty">No history matches</div>';
     } else {
-      list.innerHTML = history.map(_historyItemHTML).join("");
+      list.innerHTML = visible.map(_historyItemHTML).join("");
     }
   }
 
@@ -2196,12 +2412,6 @@
       renderPanel();
     });
 
-    panel.querySelector("#bi-sort").addEventListener("change", (e) => {
-      sortMode = e.target.value;
-      localStorage.setItem(STORAGE_SORT, sortMode);
-      renderPanel();
-    });
-
     const toggleFilter = (key) => {
       filters = { ...filters, [key]: !filters[key] };
       _saveObject(localStorage, STORAGE_FILTERS, filters);
@@ -2219,6 +2429,7 @@
 
     panel.querySelector("#bi-clear-history").addEventListener("click", () => {
       history = [];
+      selectedHistoryIds.clear();
       _saveHistory();
       _renderHistoryPanel(panel);
       _syncControlState(panel);
@@ -2232,12 +2443,73 @@
       e.stopPropagation();
       const id = deleteButton.dataset.historyId;
       history = history.filter((item) => item.id !== id);
+      selectedHistoryIds.delete(id);
       _saveHistory();
       _renderHistoryPanel(panel);
       _updateFooter(panel, visibleProfiles().length, orderedProfiles().length);
       _syncControlState(panel);
       _syncBodyHeight(panel);
     });
+
+    panel.querySelector("#bi-history-list").addEventListener("change", (e) => {
+      const checkbox = e.target.closest(".bi-history-checkbox");
+      if (!checkbox) return;
+      const id = checkbox.dataset.historyId;
+      if (checkbox.checked) selectedHistoryIds.add(id);
+      else selectedHistoryIds.delete(id);
+      _renderHistoryPanel(panel);
+    });
+
+    panel.querySelector("#bi-history-search").addEventListener("input", (e) => {
+      historyFilters = { ...historyFilters, query: e.target.value };
+      _saveHistoryFilters();
+      _renderHistoryPanel(panel);
+    });
+
+    panel.querySelector("#bi-history-vote").addEventListener("change", (e) => {
+      historyFilters = { ...historyFilters, vote: e.target.value };
+      _saveHistoryFilters();
+      _renderHistoryPanel(panel);
+    });
+
+    panel.querySelector("#bi-history-sort").addEventListener("change", (e) => {
+      historyFilters = { ...historyFilters, sort: e.target.value };
+      _saveHistoryFilters();
+      _renderHistoryPanel(panel);
+    });
+
+    panel.querySelector("#bi-history-date").addEventListener("change", (e) => {
+      historyFilters = { ...historyFilters, date: e.target.value };
+      _saveHistoryFilters();
+      _renderHistoryPanel(panel);
+    });
+
+    const toggleHistoryFilter = (key) => {
+      historyFilters = { ...historyFilters, [key]: !historyFilters[key] };
+      _saveHistoryFilters();
+      _renderHistoryPanel(panel);
+    };
+    panel
+      .querySelector("#bi-history-filter-voted")
+      .addEventListener("click", () => toggleHistoryFilter("voted"));
+    panel
+      .querySelector("#bi-history-filter-verified")
+      .addEventListener("click", () => toggleHistoryFilter("verified"));
+    panel
+      .querySelector("#bi-history-filter-fit")
+      .addEventListener("click", () => toggleHistoryFilter("fit"));
+
+    panel.querySelector("#bi-history-select-all").addEventListener("change", (e) => {
+      _visibleHistory().forEach((item) => {
+        if (e.target.checked) selectedHistoryIds.add(item.id);
+        else selectedHistoryIds.delete(item.id);
+      });
+      _renderHistoryPanel(panel);
+    });
+
+    panel
+      .querySelector("#bi-history-export")
+      .addEventListener("click", () => _startHistoryExport(panel));
 
     panel.querySelectorAll("#bi-preferences-panel input").forEach((input) => {
       input.addEventListener("input", () => {
@@ -2523,6 +2795,23 @@
       diagnostics.historyStorage = "fallback";
       diagnostics.lastError = e.data.message || "History storage failed";
       renderPanel();
+    } else if (e.data.type === MSG_EXPORT_PROGRESS) {
+      const status = document.getElementById("bi-export-status");
+      if (status) status.textContent = e.data.message || "Preparing export…";
+    } else if (e.data.type === MSG_EXPORT_DONE) {
+      exportInProgress = false;
+      const panel = document.getElementById(PANEL_ID);
+      const status = document.getElementById("bi-export-status");
+      if (status)
+        status.textContent = e.data.message || "Export downloaded";
+      if (panel) _renderHistoryPanel(panel);
+    } else if (e.data.type === MSG_EXPORT_ERROR) {
+      exportInProgress = false;
+      const panel = document.getElementById(PANEL_ID);
+      const status = document.getElementById("bi-export-status");
+      if (status)
+        status.textContent = e.data.message || "Export failed";
+      if (panel) _renderHistoryPanel(panel);
     }
   });
 

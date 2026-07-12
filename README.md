@@ -28,14 +28,16 @@ This version keeps the original Bumble Web queue visibility idea and adds the fe
 | **Browser support** | README and install flow now target Chromium browsers, including Chrome, Edge, Brave, Opera, and Vivaldi. |
 | **Source install** | Clone the repository and load it unpacked so you work directly from the source. |
 | **Tabbed UI** | Dedicated `Queue`, `Rules`, `History`, and `Fields` tabs so each feature has its own space. |
-| **Queue controls** | Search, filter chips, and sorting by queue order, voted first, verified first, best fit, nearest, photos, or name. |
+| **Queue controls** | Search and filter chips keep the visible stack in Bumble's real queue order. |
 | **Preference rules** | Fit scoring for voted, verified, age, distance, photo count, location, height, intent, drinking, smoking, kids, exercise, education, required keywords, and blocked words. |
 | **Persistent history** | Swipe history is saved in extension storage and remains until you delete records or clear extension data. |
 | **Rich history records** | History stores parsed profile details, raw payload data where available, photo URLs, vote labels, timestamps, and per-record delete controls. |
+| **History tools** | Search, filter, sort, and select saved swipes by vote, verification, prior vote, fit, date, or name. |
+| **Complete exports** | Export selected or filtered history as JSON, CSV, a photos-only ZIP, or a complete offline ZIP with metadata, an HTML index, and downloaded pictures. |
 | **Photos** | Profile cards include a gallery. Thumbnails switch the in-card preview, and the larger preview opens the full-size image. |
 | **Full-size display** | Profile images use contained sizing so clicked/expanded previews preserve the photo ratio instead of forcing aggressive crops. |
 | **Interests and prompts** | Captures interests, hobbies, badges, and numeric Bumble prompt answers instead of treating prompt IDs as unknown fields. |
-| **Location and distance** | Promotes Bumble's `location` field into the profile, parses distance from mixed location strings, and uses it for nearest sorting and distance rules. |
+| **Location and distance** | Promotes Bumble's `location` field into the profile, parses distance from mixed location strings, and uses it for distance rules. |
 | **More profile fields** | Adds gender, occupation, religion, education aliases, star-sign aliases, and other lifestyle fields when Bumble Web sends them. |
 | **Field discovery** | Unknown payload fields are listed in `Fields` with sample values, while known prompt fields stay out of the unknown list. |
 | **Compact long text** | Bio and prompt answers are shown as compact expandable blocks instead of oversized row entries. |
@@ -74,7 +76,7 @@ Profiles are removed from the stack the instant you swipe, keeping the queue in 
 
 ## Rules and Fit Score
 
-Open the `Rules` tab to decide what counts as a better fit. Rules contribute to the `Fit N%` tag shown on profile cards and to the `Best fit` sort/filter.
+Open the `Rules` tab to decide what counts as a better fit. Rules contribute to the `Fit N%` tag shown on profile cards and to the `Fit` filter.
 
 | Rule type | Examples |
 |---|---|
@@ -96,8 +98,12 @@ History is designed as a long-term archive:
 - Records remain until you delete them, clear extension storage, or uninstall the extension.
 - Each swipe stores the profile snapshot, vote, timestamp, parsed fields, raw payload data where available, and photo URLs.
 - Individual records can be deleted, or the full history can be cleared.
+- History can be searched, filtered by vote and profile attributes, sorted, and selectively exported.
+- A complete ZIP contains schema-versioned `history.json`, analysis-ready `history.csv`, a searchable offline `index.html`, actual downloaded picture files, and a concise export summary.
+- Bumble photo URL variants are deduplicated by photo identity before download, with the highest-resolution available rendition preferred.
+- Picture downloads run through the extension background worker to avoid page-level CORS restrictions, with a direct fallback and transport diagnostics in the summary.
 
-Photo data is stored as Bumble-provided URLs/templates, not image binaries. If Bumble invalidates an image URL later, metadata remains but that image may stop loading.
+Photo data is stored as Bumble-provided URLs/templates until you export it. Complete and photos-only ZIP exports download one best-quality file per unique photo so the exported copies remain available offline. If Bumble has already invalidated a URL, the metadata remains and `export-summary.txt` reports unavailable-picture counts by profile without dumping long signed URLs.
 
 ---
 
@@ -141,11 +147,12 @@ When pulling future updates, refresh the unpacked extension from the same extens
 | **Adjust font size** | Click `A-` or `A+` |
 | **Use feature tabs** | Switch between `Queue`, `Rules`, `History`, and `Fields` |
 | **Search the queue** | Open `Queue` and type in `Search` |
-| **Sort the queue** | Use queue, voted first, verified first, best fit, nearest, photos, or name |
 | **Filter the queue** | Use the `Voted`, `Verified`, and `Fit` chips |
 | **Set preference rules** | Open `Rules` and set fit score, age, distance, location, height, lifestyle, education, keyword, and dealbreaker settings |
 | **Inspect unknown fields** | Open `Fields` to review unclassified payload fields |
 | **View saved swipes** | Open `History`; inspect records, delete one, or clear all |
+| **Find saved swipes** | Search History, filter by vote / voted / verified / fit, and sort by date, name, or fit |
+| **Export history** | Optionally select shown records, choose complete ZIP with pictures, photos ZIP, JSON, or CSV, then click `Export` |
 | **Expand a profile** | Click a card header |
 | **Expand bio/prompts** | Click a compact prose block |
 
@@ -184,7 +191,7 @@ Open DevTools on Bumble Web:
 // All profiles in queue order
 window.__beeSpy.orderedProfiles()
 
-// Profiles after current search, filters, and sort
+// Profiles after current search and filters
 window.__beeSpy.visibleProfiles()
 
 // Unknown profile fields found in the loaded queue
