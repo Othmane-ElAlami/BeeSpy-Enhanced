@@ -25,6 +25,7 @@
 
   // ── Config ────────────────────────────────────────────────────────────────
   const PANEL_ID = "bi-panel";
+  const LIGHTBOX_ID = "bi-lightbox";
   const STORAGE_THEME = "bi-theme";
   const STORAGE_FONT = "bi-fontsize";
   const STORAGE_WIDTH = "bi-width";
@@ -49,6 +50,17 @@
   const MSG_EXPORT_PROGRESS = "__beespy_export_progress__";
   const MSG_EXPORT_DONE = "__beespy_export_done__";
   const MSG_EXPORT_ERROR = "__beespy_export_error__";
+  const MSG_IMPORT_READY = "__beespy_import_ready__";
+  const MSG_IMPORT_ERROR = "__beespy_import_error__";
+  const MSG_CACHE_RESOLVE = "__beespy_cache_resolve__";
+  const MSG_CACHE_RESOLVED = "__beespy_cache_resolved__";
+  const MSG_HISTORY_MIGRATED = "__beespy_history_migrated__";
+  const MSG_CACHE_STATUS = "__beespy_cache_status__";
+  const MSG_CACHE_STATS = "__beespy_photo_cache_stats__";
+  const MSG_CACHE_CLEAR = "__beespy_photo_cache_clear__";
+  const CACHE_REF = "beespy-cache:";
+  const CACHE_PLACEHOLDER =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='320' viewBox='0 0 240 320'%3E%3Crect width='240' height='320' fill='%231a1a22'/%3E%3Ccircle cx='120' cy='145' r='28' fill='none' stroke='%2350506a' stroke-width='5'/%3E%3Cpath d='M92 190h56' stroke='%2350506a' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E";
 
   const FONT_MIN = 9;
   const FONT_MAX = 18;
@@ -59,7 +71,7 @@
   const PANEL_MIN_HEIGHT = 160;
   const PANEL_MODES = ["floating", "docked", "compact"];
   const PANEL_TABS = ["queue", "rules", "history", "fields"];
-  const APP_VERSION = "1.2.2";
+  const APP_VERSION = "1.4.1";
   const ACTION_FLASH_MS = 850;
   const VOTE_REPORTED = "reported";
 
@@ -75,6 +87,7 @@
     voted: false,
     verified: false,
     fit: false,
+    favorite: false,
     date: "all",
     sort: "newest",
   };
@@ -242,6 +255,15 @@
       ...item,
       userId: _personId(item.userId),
       vote: _voteValue(item.vote),
+      favorite: item.favorite === true,
+      notes: String(item.notes || ""),
+      tags: Array.from(
+        new Set(
+          (Array.isArray(item.tags) ? item.tags : String(item.tags || "").split(","))
+            .map((tag) => String(tag || "").trim())
+            .filter(Boolean),
+        ),
+      ),
       id:
         item.id ||
         `${_personId(item.userId) || "unknown"}-${item.at || Date.now()}-${idx}`,
@@ -297,6 +319,10 @@
   );
   let selectedHistoryIds = new Set();
   let exportInProgress = false;
+  let pendingImport = null;
+  const cachedPhotoData = new Map();
+  const requestedCachedPhotos = new Set();
+  let photoCacheStats = { count: 0, bytes: 0 };
   let panelMode = PANEL_MODES.includes(localStorage.getItem(STORAGE_MODE))
     ? localStorage.getItem(STORAGE_MODE)
     : "floating";
@@ -774,8 +800,26 @@
 
   function _photoUrl(raw, size = "") {
     if (!raw) return "";
-    const url = size ? String(raw).replace("__size__", size) : String(raw);
+    const value = String(raw);
+    if (value.startsWith(CACHE_REF)) {
+      const key = value.slice(CACHE_REF.length);
+      const cached = cachedPhotoData.get(key);
+      if (cached) return cached;
+      if (!requestedCachedPhotos.has(key)) {
+        requestedCachedPhotos.add(key);
+        window.postMessage({ type: MSG_CACHE_RESOLVE, key }, "*");
+      }
+      return CACHE_PLACEHOLDER;
+    }
+    const url = size ? value.replace("__size__", size) : value;
     return url.startsWith("//") ? "https:" + url : url;
+  }
+
+  function _cacheKeyAttr(value) {
+    const text = String(value || "");
+    return text.startsWith(CACHE_REF)
+      ? ` data-bi-cache-key="${esc(text.slice(CACHE_REF.length))}"`
+      : "";
   }
 
   function _collectPhotos(albums) {
@@ -1404,7 +1448,7 @@
     const mainHref = _photoUrl(photos[0], "1600x2000");
     const mainSrc = _photoUrl(photos[0], "720x960");
     return `<div class="bi-gallery">
-      <a class="bi-gallery-main" href="${esc(mainHref)}" target="_blank" rel="noopener">
+      <a class="bi-gallery-main" href="${esc(mainHref)}" data-bi-lightbox title="Enlarge picture">
         <img src="${esc(mainSrc)}" alt="${esc(p.name)} photo 1" loading="lazy">
       </a>
       ${
@@ -1669,7 +1713,10 @@
         <div class="bi-history-controls">
           <input class="bi-input" id="bi-history-search" type="search"
                  placeholder="Search history" autocomplete="off">
-          <div class="bi-history-control-row">
+          <details class="bi-history-tools" id="bi-history-filter-tools">
+            <summary>Filters &amp; sorting</summary>
+            <div class="bi-history-tools-body">
+              <div class="bi-history-control-row">
             <select class="bi-input bi-history-select" id="bi-history-vote" aria-label="Filter by vote">
               <option value="all">All votes</option>
               <option value="liked">Liked</option>
@@ -1690,13 +1737,19 @@
               <option value="30d">Last 30 days</option>
               <option value="90d">Last 90 days</option>
             </select>
-          </div>
-          <div class="bi-chip-row bi-history-chip-row">
+              </div>
+              <div class="bi-chip-row bi-history-chip-row">
             <button class="bi-chip" id="bi-history-filter-voted" type="button" aria-pressed="false">They voted</button>
             <button class="bi-chip" id="bi-history-filter-verified" type="button" aria-pressed="false">Verified</button>
             <button class="bi-chip" id="bi-history-filter-fit" type="button" aria-pressed="false">Fit</button>
-          </div>
-          <div class="bi-history-export-row">
+            <button class="bi-chip" id="bi-history-filter-favorite" type="button" aria-pressed="false">★ Favorites</button>
+              </div>
+            </div>
+          </details>
+          <details class="bi-history-tools" id="bi-history-backup-tools">
+            <summary>Backup, restore &amp; photo cache</summary>
+            <div class="bi-history-tools-body">
+              <div class="bi-history-export-row">
             <label class="bi-history-select-all">
               <input type="checkbox" id="bi-history-select-all">
               <span>Select shown</span>
@@ -1708,8 +1761,34 @@
               <option value="csv">CSV metadata</option>
             </select>
             <button class="bi-export-btn" id="bi-history-export" type="button">Export</button>
-          </div>
-          <div class="bi-export-status" id="bi-export-status" role="status" aria-live="polite"></div>
+              </div>
+              <div class="bi-history-import-row">
+            <label class="bi-import-btn">
+              Import JSON / ZIP
+              <input id="bi-history-import-file" type="file" accept=".json,.zip,application/json,application/zip" hidden>
+            </label>
+            <label class="bi-import-btn">
+              Import extracted folder
+              <input id="bi-history-import-folder" type="file" webkitdirectory directory multiple hidden>
+            </label>
+              </div>
+              <div class="bi-import-note">Use ZIP or extracted folder to restore actual pictures; JSON alone restores metadata.</div>
+              <div class="bi-cache-row">
+            <span id="bi-cache-status">Photo cache: checking…</span>
+            <button class="bi-link-btn" id="bi-cache-clear" type="button">Clear cache</button>
+              </div>
+              <div class="bi-import-preview" id="bi-import-preview" hidden>
+            <strong id="bi-import-title">Import ready</strong>
+            <span id="bi-import-details"></span>
+            <div>
+              <button class="bi-export-btn" id="bi-import-merge" type="button">Merge</button>
+              <button class="bi-link-btn" id="bi-import-replace" type="button">Replace all</button>
+              <button class="bi-link-btn" id="bi-import-cancel" type="button">Cancel</button>
+            </div>
+              </div>
+              <div class="bi-export-status" id="bi-export-status" role="status" aria-live="polite"></div>
+            </div>
+          </details>
         </div>
         <div class="bi-history-list" id="bi-history-list"></div>
       </section>
@@ -1836,6 +1915,8 @@
     const extraRows = (profile.extras || []).slice(0, 4).filter((e) => e.a);
     const fitMeta = _profilePreferenceMeta(profile);
     const checked = selectedHistoryIds.has(item.id) ? " checked" : "";
+    const favorite = item.favorite === true;
+    const tags = Array.isArray(item.tags) ? item.tags.join(", ") : "";
 
     return `<article class="bi-history-item" data-history-id="${esc(item.id)}">
       <label class="bi-history-picker" title="Select for export">
@@ -1843,19 +1924,26 @@
       </label>
       ${
         firstPhoto
-          ? `<a class="bi-history-photo" href="${esc(_photoUrl(firstPhoto, "1600x2000"))}" target="_blank" rel="noopener">
-        <img src="${esc(_photoUrl(firstPhoto, "160x160"))}" alt="${title}" loading="lazy">
+          ? `<a class="bi-history-photo" href="${esc(_photoUrl(firstPhoto, "1600x2000"))}" data-bi-lightbox title="Enlarge picture">
+        <img src="${esc(_photoUrl(firstPhoto, "160x160"))}"${_cacheKeyAttr(firstPhoto)} alt="${title}" loading="lazy">
       </a>`
           : '<div class="bi-history-photo bi-history-photo--empty"></div>'
       }
       <div class="bi-history-copy">
         <div class="bi-history-top">
           <span class="bi-badge ${badgeCls}">${_voteLabel(item.vote)}</span>
-          <button class="bi-link-btn bi-history-delete" type="button" data-history-id="${esc(item.id)}">Delete</button>
+          <span class="bi-history-actions">
+            <button class="bi-favorite-btn${favorite ? " bi-favorite-btn--active" : ""}" type="button" data-history-id="${esc(item.id)}" aria-pressed="${favorite}" title="${favorite ? "Remove from favorites" : "Add to favorites"}">★</button>
+            <button class="bi-link-btn bi-history-delete" type="button" data-history-id="${esc(item.id)}">Delete</button>
+          </span>
         </div>
         <div class="bi-history-name">${title}</div>
         <div class="bi-history-meta">${meta}${fitMeta.active ? ` &middot; Fit ${fitMeta.score}%` : ""}</div>
-        ${
+        ${item.tags?.length ? `<div class="bi-history-tag-preview">${item.tags.slice(0, 4).map((tag) => `<span>${esc(tag)}</span>`).join("")}</div>` : ""}
+        <details class="bi-history-record-details">
+          <summary>Profile details${photos.length ? ` · ${photos.length} photos` : ""}</summary>
+          <div class="bi-history-record-body">
+          ${
           rows.length
             ? `<div class="bi-history-detail">
           ${rows
@@ -1892,14 +1980,23 @@
               (
                 url,
                 idx,
-              ) => `<a href="${esc(_photoUrl(url, "1600x2000"))}" target="_blank" rel="noopener" title="Open saved photo ${idx + 1}">
-            <img src="${esc(_photoUrl(url, "96x96"))}" alt="${title} photo ${idx + 1}" loading="lazy">
+              ) => `<a href="${esc(_photoUrl(url, "1600x2000"))}" data-bi-lightbox title="Enlarge saved photo ${idx + 1}">
+            <img src="${esc(_photoUrl(url, "96x96"))}"${_cacheKeyAttr(url)} alt="${title} photo ${idx + 1}" loading="lazy">
           </a>`,
             )
             .join("")}
         </div>`
             : ""
         }
+          </div>
+        </details>
+        <details class="bi-history-personal">
+          <summary>${item.notes || item.tags?.length ? "Notes & tags · saved" : "Add notes & tags"}</summary>
+          <div class="bi-history-personal-fields">
+            <label><span>Tags</span><input class="bi-history-tags" type="text" data-history-id="${esc(item.id)}" value="${esc(tags)}" placeholder="Interesting, review later"></label>
+            <label><span>Private notes</span><textarea class="bi-history-notes" data-history-id="${esc(item.id)}" rows="2" placeholder="Add a note…">${esc(item.notes || "")}</textarea></label>
+          </div>
+        </details>
       </div>
     </article>`;
   }
@@ -1915,6 +2012,9 @@
       _profileSearchText(_historyProfile(item)),
       item.voteLabel,
       _voteLabel(item.vote),
+      item.favorite ? "favorite starred" : "",
+      ...(Array.isArray(item.tags) ? item.tags : []),
+      item.notes,
       new Date(Number(item.at || 0)).toLocaleString(),
     ]
       .join(" ")
@@ -1957,6 +2057,7 @@
         return false;
       if (historyFilters.fit && !_profilePreferenceMeta(profile).isFit)
         return false;
+      if (historyFilters.favorite && item.favorite !== true) return false;
       if (dateCutoff && Number(item.at || 0) < dateCutoff) return false;
       return true;
     });
@@ -2041,6 +2142,95 @@
     );
   }
 
+  function _importedLocalPhotos(item = {}) {
+    const profile = _historyProfile(item);
+    return (profile.photos || item.photos || []).filter((url) =>
+      String(url || "").startsWith("data:image/"),
+    );
+  }
+
+  function _mergeImportedHistory(importedItems) {
+    const byId = new Map(_normalizeHistory(history).map((item) => [item.id, item]));
+    _normalizeHistory(importedItems).forEach((imported) => {
+      const existing = byId.get(imported.id);
+      if (!existing) {
+        byId.set(imported.id, imported);
+        return;
+      }
+      const importedProfile = _historyProfile(imported);
+      const existingProfile = _historyProfile(existing);
+      const localPhotos = _importedLocalPhotos(imported);
+      const merged = {
+        ...imported,
+        ...existing,
+        favorite: existing.favorite === true || imported.favorite === true,
+        notes: String(existing.notes || imported.notes || ""),
+        tags: Array.from(
+          new Set([...(existing.tags || []), ...(imported.tags || [])]),
+        ),
+        profile: { ...importedProfile, ...existingProfile },
+      };
+      if (localPhotos.length) {
+        merged.photos = [...localPhotos];
+        merged.firstPhoto = localPhotos[0];
+        merged.photoCount = localPhotos.length;
+        merged.profile = {
+          ...merged.profile,
+          photos: [...localPhotos],
+          firstPhoto: localPhotos[0],
+          photoCount: localPhotos.length,
+        };
+      }
+      byId.set(imported.id, merged);
+    });
+    return Array.from(byId.values()).sort(
+      (a, b) => Number(b.at || 0) - Number(a.at || 0),
+    );
+  }
+
+  function _applyPendingImport(mode, panel) {
+    if (!pendingImport) return;
+    const imported = pendingImport;
+    if (history.length) {
+      window.postMessage(
+        {
+          type: MSG_EXPORT_REQUEST,
+          format: "zip",
+          history: _safeJsonClone(history),
+          silent: true,
+        },
+        "*",
+      );
+    }
+    history =
+      mode === "replace"
+        ? _normalizeHistory(imported.history).sort(
+            (a, b) => Number(b.at || 0) - Number(a.at || 0),
+          )
+        : _mergeImportedHistory(imported.history);
+    pendingImport = null;
+    selectedHistoryIds.clear();
+    _saveHistory();
+    panel
+      .querySelectorAll("#bi-history-import-file, #bi-history-import-folder")
+      .forEach((input) => (input.value = ""));
+    const status = panel.querySelector("#bi-export-status");
+    if (status)
+      status.textContent = `${mode === "replace" ? "Restored" : "Merged"} ${imported.recordCount} profiles${history.length ? ` · ${history.length} total` : ""}`;
+    _renderHistoryPanel(panel);
+    _syncBodyHeight(panel);
+  }
+
+  function _updateCacheStatus(panel) {
+    const cacheStatus = panel.querySelector("#bi-cache-status");
+    if (cacheStatus) {
+      const size = photoCacheStats.bytes >= 1048576
+        ? `${(photoCacheStats.bytes / 1048576).toFixed(1)} MB`
+        : `${Math.round(photoCacheStats.bytes / 1024)} KB`;
+      cacheStatus.textContent = `Photo cache: ${photoCacheStats.count} pictures · ${size}`;
+    }
+  }
+
   function _renderHistoryPanel(panel) {
     const count = panel.querySelector("#bi-history-count");
     if (count) count.textContent = String(history.length);
@@ -2049,6 +2239,7 @@
     if (!list) return;
 
     const visible = _visibleHistory();
+    _updateCacheStatus(panel);
     const summary = panel.querySelector("#bi-history-summary");
     if (summary)
       summary.textContent = `${visible.length} of ${history.length} swipes`;
@@ -2072,6 +2263,47 @@
       historyFilters.verified === true,
     );
     _setChip(panel, "#bi-history-filter-fit", historyFilters.fit === true);
+    _setChip(
+      panel,
+      "#bi-history-filter-favorite",
+      historyFilters.favorite === true,
+    );
+    const filterTools = panel.querySelector("#bi-history-filter-tools");
+    if (filterTools) {
+      const activeFilterCount = [
+        historyFilters.vote !== "all",
+        historyFilters.date !== "all",
+        historyFilters.voted,
+        historyFilters.verified,
+        historyFilters.fit,
+        historyFilters.favorite,
+      ].filter(Boolean).length;
+      const summary = filterTools.querySelector("summary");
+      if (summary)
+        summary.textContent = activeFilterCount
+          ? `Filters & sorting · ${activeFilterCount} active`
+          : "Filters & sorting";
+      filterTools.classList.toggle(
+        "bi-history-tools--active",
+        activeFilterCount > 0,
+      );
+    }
+
+    const importPreview = panel.querySelector("#bi-import-preview");
+    if (importPreview) importPreview.hidden = !pendingImport;
+    if (pendingImport) {
+      const backupTools = panel.querySelector("#bi-history-backup-tools");
+      if (backupTools) backupTools.open = true;
+      const title = panel.querySelector("#bi-import-title");
+      const details = panel.querySelector("#bi-import-details");
+      if (title) title.textContent = `${pendingImport.recordCount} profiles ready`;
+      if (details)
+        details.textContent = pendingImport.pictureCount
+          ? `${pendingImport.pictureCount} local pictures · ${pendingImport.source}`
+          : pendingImport.importType === "json"
+            ? `Metadata only · choose the complete ZIP or extracted folder to restore pictures`
+            : `0 local pictures · ${pendingImport.source}`;
+    }
 
     const allVisibleSelected =
       visible.length > 0 &&
@@ -2090,6 +2322,11 @@
         ? `Export ${count} selected`
         : `Export ${count}`;
       exportButton.disabled = exportInProgress || count === 0;
+    }
+
+    if (activeTab !== "history") {
+      list.innerHTML = "";
+      return;
     }
 
     if (!history.length) {
@@ -2257,7 +2494,10 @@
     activeTab = tab;
     localStorage.setItem(STORAGE_TAB, activeTab);
     _syncControlState(panel);
-    if (activeTab === "history") _renderHistoryPanel(panel);
+    if (activeTab === "history") {
+      _renderHistoryPanel(panel);
+      window.postMessage({ type: MSG_CACHE_STATS }, "*");
+    }
     if (activeTab === "fields") _renderFieldsPanel(panel);
     _syncBodyHeight(panel);
   }
@@ -2328,6 +2568,32 @@
     _applyPanelMode(panel);
   }
 
+  function _closeLightbox() {
+    document.getElementById(LIGHTBOX_ID)?.remove();
+  }
+
+  function _openLightbox(url, alt = "Profile picture") {
+    if (!url) return;
+    _closeLightbox();
+    const lightbox = document.createElement("div");
+    lightbox.id = LIGHTBOX_ID;
+    lightbox.className = "bi-lightbox";
+    lightbox.setAttribute("role", "dialog");
+    lightbox.setAttribute("aria-modal", "true");
+    lightbox.setAttribute("aria-label", "Enlarged profile picture");
+    lightbox.innerHTML = `<button class="bi-lightbox-close" type="button" aria-label="Close enlarged picture">×</button><img alt="${esc(alt)}">`;
+    lightbox.querySelector("img").src = url;
+    lightbox.addEventListener("click", (event) => {
+      if (
+        event.target === lightbox ||
+        event.target.closest(".bi-lightbox-close")
+      )
+        _closeLightbox();
+    });
+    document.body.appendChild(lightbox);
+    lightbox.querySelector(".bi-lightbox-close")?.focus();
+  }
+
   // ── Panel DOM ─────────────────────────────────────────────────────────────
   function getOrCreatePanel() {
     let panel = document.getElementById(PANEL_ID);
@@ -2349,12 +2615,22 @@
       _syncControlState(panel);
       _renderHistoryPanel(panel);
       _renderFieldsPanel(panel);
+      window.postMessage({ type: MSG_CACHE_STATS }, "*");
     }
     return panel;
   }
 
   // ── Panel events ──────────────────────────────────────────────────────────
   function _attachPanelEvents(panel) {
+    panel.addEventListener("click", (event) => {
+      const photoLink = event.target.closest("[data-bi-lightbox]");
+      if (!photoLink) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const image = photoLink.querySelector("img");
+      _openLightbox(photoLink.href, image?.alt || "Profile picture");
+    });
+
     panel.querySelector("#bi-collapse").addEventListener("click", (e) => {
       e.stopPropagation();
       _toggleCollapsed(panel);
@@ -2437,6 +2713,18 @@
     });
 
     panel.querySelector("#bi-history-list").addEventListener("click", (e) => {
+      const favoriteButton = e.target.closest(".bi-favorite-btn");
+      if (favoriteButton) {
+        e.preventDefault();
+        e.stopPropagation();
+        const item = history.find((entry) => entry.id === favoriteButton.dataset.historyId);
+        if (item) {
+          item.favorite = item.favorite !== true;
+          _saveHistory();
+          _renderHistoryPanel(panel);
+        }
+        return;
+      }
       const deleteButton = e.target.closest(".bi-history-delete");
       if (!deleteButton) return;
       e.preventDefault();
@@ -2453,11 +2741,32 @@
 
     panel.querySelector("#bi-history-list").addEventListener("change", (e) => {
       const checkbox = e.target.closest(".bi-history-checkbox");
-      if (!checkbox) return;
-      const id = checkbox.dataset.historyId;
-      if (checkbox.checked) selectedHistoryIds.add(id);
-      else selectedHistoryIds.delete(id);
-      _renderHistoryPanel(panel);
+      if (checkbox) {
+        const id = checkbox.dataset.historyId;
+        if (checkbox.checked) selectedHistoryIds.add(id);
+        else selectedHistoryIds.delete(id);
+        _renderHistoryPanel(panel);
+        return;
+      }
+      const tagsInput = e.target.closest(".bi-history-tags");
+      const notesInput = e.target.closest(".bi-history-notes");
+      const personalInput = tagsInput || notesInput;
+      if (!personalInput) return;
+      const item = history.find((entry) => entry.id === personalInput.dataset.historyId);
+      if (!item) return;
+      if (tagsInput) {
+        item.tags = Array.from(
+          new Set(
+            tagsInput.value
+              .split(",")
+              .map((tag) => tag.trim())
+              .filter(Boolean),
+          ),
+        );
+      } else {
+        item.notes = notesInput.value.trim();
+      }
+      _saveHistory();
     });
 
     panel.querySelector("#bi-history-search").addEventListener("input", (e) => {
@@ -2498,6 +2807,9 @@
     panel
       .querySelector("#bi-history-filter-fit")
       .addEventListener("click", () => toggleHistoryFilter("fit"));
+    panel
+      .querySelector("#bi-history-filter-favorite")
+      .addEventListener("click", () => toggleHistoryFilter("favorite"));
 
     panel.querySelector("#bi-history-select-all").addEventListener("change", (e) => {
       _visibleHistory().forEach((item) => {
@@ -2510,6 +2822,33 @@
     panel
       .querySelector("#bi-history-export")
       .addEventListener("click", () => _startHistoryExport(panel));
+
+    panel
+      .querySelector("#bi-import-merge")
+      .addEventListener("click", () => _applyPendingImport("merge", panel));
+    panel
+      .querySelector("#bi-import-replace")
+      .addEventListener("click", () => _applyPendingImport("replace", panel));
+    panel.querySelector("#bi-import-cancel").addEventListener("click", () => {
+      pendingImport = null;
+      panel
+        .querySelectorAll("#bi-history-import-file, #bi-history-import-folder")
+        .forEach((input) => (input.value = ""));
+      _renderHistoryPanel(panel);
+    });
+    panel.querySelector("#bi-cache-clear").addEventListener("click", () => {
+      if (
+        !window.confirm(
+          "Clear BeeSpy's binary photo cache? Imported pictures that exist only in the cache will no longer be available unless you import their ZIP or folder again.",
+        )
+      )
+        return;
+      cachedPhotoData.clear();
+      requestedCachedPhotos.clear();
+      photoCacheStats = { count: 0, bytes: 0 };
+      window.postMessage({ type: MSG_CACHE_CLEAR }, "*");
+      _renderHistoryPanel(panel);
+    });
 
     panel.querySelectorAll("#bi-preferences-panel input").forEach((input) => {
       input.addEventListener("input", () => {
@@ -2719,6 +3058,12 @@
     document.addEventListener("keydown", (e) => {
       const panel = document.getElementById(PANEL_ID);
 
+      if (e.key === "Escape" && document.getElementById(LIGHTBOX_ID)) {
+        e.preventDefault();
+        _closeLightbox();
+        return;
+      }
+
       if (
         e.key === "Escape" &&
         panel &&
@@ -2812,6 +3157,54 @@
       if (status)
         status.textContent = e.data.message || "Export failed";
       if (panel) _renderHistoryPanel(panel);
+    } else if (e.data.type === MSG_IMPORT_READY) {
+      pendingImport = {
+        source: String(e.data.source || "BeeSpy backup"),
+        recordCount: Number(e.data.recordCount || 0),
+        pictureCount: Number(e.data.pictureCount || 0),
+        importType: String(e.data.importType || "json"),
+        history: _normalizeHistory(e.data.history),
+      };
+      const panel = document.getElementById(PANEL_ID);
+      const status = document.getElementById("bi-export-status");
+      if (status) status.textContent = "Review the import preview below";
+      if (panel) {
+        _renderHistoryPanel(panel);
+        _syncBodyHeight(panel);
+      }
+    } else if (e.data.type === MSG_IMPORT_ERROR) {
+      pendingImport = null;
+      const panel = document.getElementById(PANEL_ID);
+      const status = document.getElementById("bi-export-status");
+      if (status) status.textContent = e.data.message || "Import failed";
+      if (panel) _renderHistoryPanel(panel);
+    } else if (e.data.type === MSG_HISTORY_MIGRATED) {
+      history = _normalizeHistory(e.data.history);
+      _saveObject(localStorage, STORAGE_HISTORY, history);
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) _renderHistoryPanel(panel);
+    } else if (e.data.type === MSG_CACHE_RESOLVED) {
+      const key = String(e.data.key || "");
+      const dataUrl = String(e.data.dataUrl || "");
+      if (key && dataUrl) {
+        cachedPhotoData.set(key, dataUrl);
+        document
+          .querySelectorAll(
+            `[data-bi-cache-key="${_cssEscape(key)}"]`,
+          )
+          .forEach((image) => {
+            image.src = dataUrl;
+            const link = image.closest("a[data-bi-lightbox]");
+            if (link) link.href = dataUrl;
+          });
+      }
+    } else if (e.data.type === MSG_CACHE_STATUS) {
+      photoCacheStats = {
+        count: Number(e.data.count || 0),
+        bytes: Number(e.data.bytes || 0),
+      };
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) _updateCacheStatus(panel);
     }
   });
 

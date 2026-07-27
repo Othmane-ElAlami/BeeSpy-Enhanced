@@ -16,8 +16,21 @@
   const EXPORT_DONE = '__beespy_export_done__';
   const EXPORT_ERROR = '__beespy_export_error__';
   const FETCH_PHOTO = '__beespy_fetch_photo__';
+  const IMPORT_READY = '__beespy_import_ready__';
+  const IMPORT_ERROR = '__beespy_import_error__';
+  const CACHE_GET = '__beespy_photo_cache_get__';
+  const CACHE_PUT = '__beespy_photo_cache_put__';
+  const CACHE_WARM = '__beespy_photo_cache_warm__';
+  const CACHE_STATS = '__beespy_photo_cache_stats__';
+  const CACHE_CLEAR = '__beespy_photo_cache_clear__';
+  const CACHE_RESOLVE = '__beespy_cache_resolve__';
+  const CACHE_RESOLVED = '__beespy_cache_resolved__';
+  const HISTORY_MIGRATED = '__beespy_history_migrated__';
+  const CACHE_STATUS = '__beespy_cache_status__';
+  const CACHE_REF = 'beespy-cache:';
 
   const encoder = new TextEncoder();
+  const warmedPhotoKeys = new Set();
 
   function post(type, payload = {}) {
     window.postMessage({ type, ...payload }, '*');
@@ -153,6 +166,9 @@
       ['vote_code', item => item.vote],
       ['swiped_at', item => isoDate(item.at)],
       ['fit_score', item => item.fitScore],
+      ['favorite', item => item.favorite === true],
+      ['tags', item => item.tags || []],
+      ['notes', item => item.notes],
       ['they_voted', item => Boolean(profileFor(item).hasUserVoted || item.hasUserVoted)],
       ['verified', item => Boolean(profileFor(item).verified || item.verified)],
       ['location', item => profileFor(item).location || item.location],
@@ -198,35 +214,51 @@
     return data;
   }
 
-  function backgroundPhoto(url) {
+  function toBase64Bytes(data) {
+    const chunks = [];
+    const size = 0x8000;
+    for (let i = 0; i < data.length; i += size)
+      chunks.push(String.fromCharCode(...data.subarray(i, i + size)));
+    return btoa(chunks.join(''));
+  }
+
+  function workerRequest(message) {
     return new Promise((resolve, reject) => {
       if (!chrome?.runtime?.sendMessage) {
         reject(new Error('Extension background worker is unavailable'));
         return;
       }
-      chrome.runtime.sendMessage({ type: FETCH_PHOTO, url }, response => {
+      chrome.runtime.sendMessage(message, response => {
         const runtimeError = chrome.runtime.lastError;
         if (runtimeError) {
           reject(new Error(runtimeError.message || 'Background message failed'));
           return;
         }
         if (!response?.ok) {
-          reject(new Error(response?.message || 'Background photo fetch failed'));
+          reject(new Error(response?.message || 'Background request failed'));
           return;
         }
-        try {
-          const data = fromBase64(response.dataBase64);
-          if (response.byteLength && data.length !== response.byteLength)
-            throw new Error('Background photo response was incomplete');
-          resolve({
-            data,
-            contentType: response.contentType || '',
-            transport: 'background',
-          });
-        } catch (err) {
-          reject(err);
-        }
+        resolve(response);
       });
+    });
+  }
+
+  function backgroundPhoto(url) {
+    const value = String(url || '');
+    const isCachedReference = value.startsWith(CACHE_REF);
+    const message = isCachedReference
+      ? { type: CACHE_GET, key: value.slice(CACHE_REF.length) }
+      : { type: FETCH_PHOTO, key: photoIdentity(value), url: value };
+    return workerRequest(message).then(response => {
+      const data = fromBase64(response.dataBase64);
+      if (response.byteLength && data.length !== response.byteLength)
+        throw new Error('Background photo response was incomplete');
+      return {
+        data,
+        contentType: response.contentType || '',
+        transport: response.cached ? 'binary-cache' : 'background-fetch',
+        cached: response.cached === true,
+      };
     });
   }
 
@@ -245,11 +277,25 @@
   }
 
   async function loadPhoto(url, diagnostics) {
+    if (String(url || '').startsWith('data:image/')) {
+      diagnostics.localDataAttempts++;
+      try {
+        const result = await directPhoto(url);
+        result.transport = 'restored-local-data';
+        diagnostics.localDataSucceeded++;
+        return result;
+      } catch (err) {
+        diagnostics.localDataFailed++;
+        throw err;
+      }
+    }
     let backgroundError = '';
     diagnostics.backgroundAttempts++;
     try {
       const result = await backgroundPhoto(url);
       diagnostics.backgroundSucceeded++;
+      if (result.cached) diagnostics.cacheHits++;
+      else diagnostics.backgroundNetworkFetched++;
       return result;
     } catch (err) {
       diagnostics.backgroundFailed++;
@@ -261,6 +307,9 @@
         reason: backgroundError,
       });
     }
+
+    if (String(url || '').startsWith(CACHE_REF))
+      throw new Error(`Cached picture unavailable: ${backgroundError}`);
 
     diagnostics.directFallbackAttempts++;
     try {
@@ -274,6 +323,99 @@
         `Background: ${backgroundError}; direct fallback: ${fallbackError}`,
       );
     }
+  }
+
+  function dataUrlParts(value) {
+    const match = String(value || '').match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is);
+    if (!match) return null;
+    return { contentType: match[1].toLowerCase(), data: fromBase64(match[2]) };
+  }
+
+  function localCacheKey(data) {
+    return `local:${data.length}:${crc32(data).toString(16).padStart(8, '0')}`;
+  }
+
+  async function migrateBase64History(inputHistory) {
+    const history = JSON.parse(JSON.stringify(Array.isArray(inputHistory) ? inputHistory : []));
+    const migratedDataUrls = new Map();
+    let changed = false;
+    for (const item of history) {
+      const profile = profileFor(item);
+      const sourcePhotos = rawPhotosFor(item);
+      const migratedPhotos = [];
+      for (const value of sourcePhotos) {
+        const parsed = dataUrlParts(value);
+        if (!parsed) {
+          migratedPhotos.push(value);
+          continue;
+        }
+        if (migratedDataUrls.has(value)) {
+          migratedPhotos.push(migratedDataUrls.get(value));
+          changed = true;
+          continue;
+        }
+        const key = localCacheKey(parsed.data);
+        try {
+          await workerRequest({
+            type: CACHE_PUT,
+            key,
+            contentType: parsed.contentType,
+            dataBase64: toBase64Bytes(parsed.data),
+          });
+          const reference = `${CACHE_REF}${key}`;
+          migratedDataUrls.set(value, reference);
+          migratedPhotos.push(reference);
+          changed = true;
+        } catch (err) {
+          console.warn('[BeeSpy cache] base64 migration failed', err);
+          migratedPhotos.push(value);
+        }
+      }
+      const photos = Array.from(new Set(migratedPhotos.filter(Boolean)));
+      item.photos = [...photos];
+      item.firstPhoto = photos[0] || '';
+      item.photoCount = photos.length;
+      item.profile = {
+        ...profile,
+        photos: [...photos],
+        firstPhoto: photos[0] || '',
+        photoCount: photos.length,
+      };
+    }
+    return { history, changed };
+  }
+
+  async function warmHistoryPhotos(history) {
+    const jobs = [];
+    for (const item of Array.isArray(history) ? history : []) {
+      for (const url of photosFor(item)) {
+        if (
+          !url ||
+          String(url).startsWith(CACHE_REF) ||
+          String(url).startsWith('data:image/')
+        )
+          continue;
+        const key = photoIdentity(url);
+        if (!key || warmedPhotoKeys.has(key)) continue;
+        warmedPhotoKeys.add(key);
+        jobs.push({ key, url });
+      }
+    }
+    for (let i = 0; i < jobs.length; i += 20) {
+      try {
+        await workerRequest({ type: CACHE_WARM, jobs: jobs.slice(i, i + 20) });
+      } catch (err) {
+        console.warn('[BeeSpy cache] background warm failed', err);
+      }
+    }
+    await refreshCacheStats();
+  }
+
+  async function refreshCacheStats() {
+    try {
+      const stats = await workerRequest({ type: CACHE_STATS });
+      post(CACHE_STATUS, { count: stats.count || 0, bytes: stats.bytes || 0 });
+    } catch (_) {}
   }
 
   function bytes(value) {
@@ -422,6 +564,8 @@
         profile.education,
         profile.interests,
         profile.about,
+        ...(item.tags || []),
+        item.notes,
         ...(profile.prompts || []).flatMap(prompt => [prompt.q, prompt.a]),
       ].filter(Boolean).join(' ').toLowerCase();
       const badges = [
@@ -435,10 +579,13 @@
         profile.verified || item.verified
           ? '<span class="badge badge-good">Verified</span>'
           : '',
+        item.favorite === true
+          ? '<span class="badge badge-favorite">★ Favorite</span>'
+          : '',
       ].filter(Boolean).join('');
       const photos = paths.length
         ? `<div class="gallery">${paths.map((path, index) =>
-          `<a href="${htmlEscape(path)}" target="_blank" rel="noopener"><img src="${htmlEscape(path)}" alt="${htmlEscape(title)} photo ${index + 1}" loading="lazy"></a>`).join('')}</div>`
+          `<a class="offline-photo" href="${htmlEscape(path)}"><img src="${htmlEscape(path)}" alt="${htmlEscape(title)} photo ${index + 1}" loading="lazy"></a>`).join('')}</div>`
         : '<div class="no-photos">No pictures were available for this profile</div>';
       const detailPairs = [
         ['Location', profile.location],
@@ -470,6 +617,8 @@
         ${photos}
         ${profile.about ? `<section><h3>About</h3><p class="prose">${htmlEscape(profile.about)}</p></section>` : ''}
         ${profile.interests ? `<section><h3>Interests</h3><p class="prose">${htmlEscape(profile.interests)}</p></section>` : ''}
+        ${item.tags?.length ? `<section><h3>Tags</h3><p class="prose">${htmlEscape(item.tags.join(', '))}</p></section>` : ''}
+        ${item.notes ? `<section><h3>Private notes</h3><p class="prose">${htmlEscape(item.notes)}</p></section>` : ''}
         ${details}${promptHtml}
       </article>`;
     }).join('');
@@ -486,8 +635,9 @@
     .stats{display:grid;grid-template-columns:repeat(4,minmax(120px,1fr));gap:10px;margin:0 0 16px}.stat{padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}.stat strong{display:block;font-size:22px}.stat span{color:var(--muted);font-size:12px}
     .toolbar{position:sticky;top:0;z-index:5;display:grid;grid-template-columns:minmax(200px,1fr) 170px 170px 170px;gap:9px;padding:12px;margin-bottom:18px;border:1px solid var(--line);border-radius:13px;background:rgba(23,23,31,.96);backdrop-filter:blur(12px)}input,select{width:100%;min-height:42px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);color:var(--text);font:inherit;padding:0 12px}input:focus,select:focus{outline:2px solid rgba(255,122,32,.45);border-color:var(--accent)}
     #results{align-self:center;color:var(--muted);font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:16px}.profile-card{min-width:0;padding:18px;border:1px solid var(--line);border-radius:15px;background:var(--panel);box-shadow:0 10px 30px rgba(0,0,0,.18)}.profile-card[hidden]{display:none}
-    .card-heading{display:flex;align-items:start;justify-content:space-between;gap:14px;margin-bottom:13px}.card-heading h2{margin:0 0 8px;font-size:23px}.card-heading time{color:var(--muted);font-size:11px;white-space:nowrap}.badges{display:flex;flex-wrap:wrap;gap:6px}.badge{padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);color:var(--muted);font-size:11px;font-weight:700}.vote-liked,.vote-super{border-color:rgba(74,222,128,.35);color:var(--good)}.vote-passed,.vote-reported{color:#fca5a5}.badge-good{color:var(--good)}
+    .card-heading{display:flex;align-items:start;justify-content:space-between;gap:14px;margin-bottom:13px}.card-heading h2{margin:0 0 8px;font-size:23px}.card-heading time{color:var(--muted);font-size:11px;white-space:nowrap}.badges{display:flex;flex-wrap:wrap;gap:6px}.badge{padding:3px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel2);color:var(--muted);font-size:11px;font-weight:700}.vote-liked,.vote-super{border-color:rgba(74,222,128,.35);color:var(--good)}.vote-passed,.vote-reported{color:#fca5a5}.badge-good{color:var(--good)}.badge-favorite{color:#f5b81b}
     .gallery{display:grid;grid-auto-columns:minmax(170px,43%);grid-auto-flow:column;gap:8px;overflow-x:auto;scroll-snap-type:x mandatory;padding:1px 1px 9px}.gallery a{display:block;aspect-ratio:3/4;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:#0a0a0d;scroll-snap-align:start}.gallery img{display:block;width:100%;height:100%;object-fit:contain}.no-photos{display:grid;min-height:110px;place-items:center;border:1px dashed var(--line);border-radius:10px;color:var(--muted)}
+    .viewer{position:fixed;inset:0;z-index:999;display:grid;place-items:center;padding:28px;background:rgba(0,0,0,.9);backdrop-filter:blur(14px)}.viewer[hidden]{display:none}.viewer img{max-width:min(96vw,1400px);max-height:92vh;object-fit:contain;border-radius:10px;box-shadow:0 25px 80px #000}.viewer button{position:absolute;top:18px;right:22px;width:44px;height:44px;border:1px solid #555;border-radius:50%;background:#17171f;color:white;font-size:30px;line-height:1;cursor:pointer}
     section{margin-top:16px}h3{margin:0 0 5px;color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}.prose,.prompt p{margin:0;white-space:pre-wrap;word-break:break-word}.prompt{margin-top:9px;padding:10px;border-radius:8px;background:var(--panel2)}.prompt strong{font-size:12px}.prompt p{margin-top:3px;color:#dddde5}
     dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:16px 0 0}dl div{padding:9px;border-radius:8px;background:var(--panel2)}dt{color:var(--muted);font-size:10px;font-weight:700;text-transform:uppercase}dd{margin:2px 0 0;word-break:break-word}
     @media(max-width:760px){.page{padding:15px}.hero{align-items:start;flex-direction:column}.stats{grid-template-columns:repeat(2,1fr)}.toolbar{grid-template-columns:1fr 1fr}.toolbar input{grid-column:1/-1}.card-heading{flex-direction:column}.gallery{grid-auto-columns:75%}}
@@ -509,8 +659,9 @@
     <select id="verified" aria-label="Filter by verification"><option value="">Any verification</option><option value="yes">Verified</option><option value="no">Unverified</option></select>
   </div>
   <div class="grid" id="profiles">${cards}</div>
+  <div class="viewer" id="viewer" hidden role="dialog" aria-modal="true" aria-label="Enlarged profile picture"><button type="button" aria-label="Close">×</button><img alt=""></div>
 </main>
-<script>(()=>{const cards=[...document.querySelectorAll('.profile-card')],search=document.querySelector('#search'),vote=document.querySelector('#vote'),pictures=document.querySelector('#pictures'),verified=document.querySelector('#verified'),results=document.querySelector('#results');function apply(){const q=search.value.trim().toLowerCase();let shown=0;cards.forEach(card=>{const visible=(!q||card.dataset.search.includes(q))&&(!vote.value||card.dataset.vote===vote.value)&&(!pictures.value||card.dataset.pictures===pictures.value)&&(!verified.value||card.dataset.verified===verified.value);card.hidden=!visible;if(visible)shown++});results.textContent=shown+' of '+cards.length+' profiles'}[search,vote,pictures,verified].forEach(control=>control.addEventListener('input',apply))})();</script>
+<script>(()=>{const cards=[...document.querySelectorAll('.profile-card')],search=document.querySelector('#search'),vote=document.querySelector('#vote'),pictures=document.querySelector('#pictures'),verified=document.querySelector('#verified'),results=document.querySelector('#results'),viewer=document.querySelector('#viewer'),viewerImage=viewer.querySelector('img');function apply(){const q=search.value.trim().toLowerCase();let shown=0;cards.forEach(card=>{const visible=(!q||card.dataset.search.includes(q))&&(!vote.value||card.dataset.vote===vote.value)&&(!pictures.value||card.dataset.pictures===pictures.value)&&(!verified.value||card.dataset.verified===verified.value);card.hidden=!visible;if(visible)shown++});results.textContent=shown+' of '+cards.length+' profiles'}function closeViewer(){viewer.hidden=true;viewerImage.removeAttribute('src')}[search,vote,pictures,verified].forEach(control=>control.addEventListener('input',apply));document.querySelectorAll('.offline-photo').forEach(link=>link.addEventListener('click',event=>{event.preventDefault();viewerImage.src=link.href;viewerImage.alt=link.querySelector('img')?.alt||'Profile picture';viewer.hidden=false;viewer.querySelector('button').focus()}));viewer.addEventListener('click',event=>{if(event.target===viewer||event.target.closest('button'))closeViewer()});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!viewer.hidden)closeViewer()})})();</script>
 </body></html>`;
   }
 
@@ -552,14 +703,183 @@
       `Duplicate photo references removed before download: ${summary.duplicatePhotoReferencesRemoved}`,
       `Exact duplicate files skipped after download: ${summary.duplicateFilesSkipped}`,
       `Photo retrieval: ${summary.photoRetrieval}`,
+      `Binary cache hits: ${summary.binaryCacheHits}`,
+      `New background downloads: ${summary.backgroundNetworkFetched}`,
       `Background fetches: ${summary.backgroundFetchSucceeded}/${summary.backgroundFetchAttempts} succeeded`,
       `Direct fallbacks: ${summary.directFallbackSucceeded}/${summary.directFallbackAttempts} succeeded`,
+      `Restored local pictures: ${summary.localDataSucceeded}/${summary.localDataAttempts} read`,
       `Files in archive: ${summary.archiveFileCount}`,
       '',
       ...(failureLines.length
         ? ['Unavailable pictures by profile:', ...failureLines]
         : ['All discovered pictures were saved successfully.']),
     ].join('\r\n');
+  }
+
+  function readStoredZip(data) {
+    const entries = new Map();
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let offset = 0;
+    while (offset + 30 <= data.length) {
+      const signature = view.getUint32(offset, true);
+      if (signature !== 0x04034b50) break;
+      const method = view.getUint16(offset + 8, true);
+      const compressedSize = view.getUint32(offset + 18, true);
+      const nameLength = view.getUint16(offset + 26, true);
+      const extraLength = view.getUint16(offset + 28, true);
+      if (method !== 0)
+        throw new Error('This ZIP uses compression that BeeSpy cannot restore');
+      const nameStart = offset + 30;
+      const dataStart = nameStart + nameLength + extraLength;
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > data.length) throw new Error('ZIP file is incomplete');
+      const name = new TextDecoder().decode(
+        data.subarray(nameStart, nameStart + nameLength),
+      );
+      entries.set(name.replace(/\\/g, '/'), data.slice(dataStart, dataEnd));
+      offset = dataEnd;
+    }
+    if (!entries.size) throw new Error('No readable files were found in the ZIP');
+    return entries;
+  }
+
+  function pictureMime(path) {
+    const extension = String(path || '').split('.').pop().toLowerCase();
+    return {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      avif: 'image/avif',
+    }[extension] || 'image/jpeg';
+  }
+
+  function importedHistory(value) {
+    const history = Array.isArray(value) ? value : value?.history;
+    if (!Array.isArray(history))
+      throw new Error('The backup does not contain a BeeSpy history array');
+    return history.filter(item => item && typeof item === 'object');
+  }
+
+  async function restoreLocalPictures(history, readPicture) {
+    let pictureCount = 0;
+    for (const item of history) {
+      const paths = Array.isArray(item.photoExport?.savedFiles)
+        ? item.photoExport.savedFiles
+        : [];
+      const localPhotos = [];
+      for (const path of paths) {
+        const bytes = await readPicture(String(path).replace(/\\/g, '/'));
+        if (!bytes?.length) continue;
+        pictureCount++;
+        localPhotos.push(
+          `data:${pictureMime(path)};base64,${toBase64Bytes(bytes)}`,
+        );
+      }
+      if (!localPhotos.length) continue;
+      const profile = profileFor(item);
+      item.photos = [...localPhotos];
+      item.firstPhoto = localPhotos[0];
+      item.photoCount = localPhotos.length;
+      item.profile = {
+        ...profile,
+        photos: [...localPhotos],
+        firstPhoto: localPhotos[0],
+        photoCount: localPhotos.length,
+      };
+    }
+    return pictureCount;
+  }
+
+  async function parseImportFolder(files) {
+    const items = Array.from(files || []);
+    if (!items.length) throw new Error('No extracted backup folder selected');
+    const totalSize = items.reduce((sum, file) => sum + Number(file.size || 0), 0);
+    if (totalSize > 600 * 1024 * 1024)
+      throw new Error('Backup folder is larger than the 600 MB import limit');
+    const historyFile = items.find(file =>
+      /(^|\/)history\.json$/i.test(file.webkitRelativePath || file.name),
+    );
+    if (!historyFile) throw new Error('The selected folder does not contain history.json');
+    const historyRelative = String(
+      historyFile.webkitRelativePath || historyFile.name,
+    ).replace(/\\/g, '/');
+    const rootPrefix = historyRelative.slice(0, -'history.json'.length);
+    const byPath = new Map();
+    items.forEach(file => {
+      const relative = String(file.webkitRelativePath || file.name).replace(
+        /\\/g,
+        '/',
+      );
+      const path = relative.startsWith(rootPrefix)
+        ? relative.slice(rootPrefix.length)
+        : relative;
+      byPath.set(path, file);
+    });
+    const historyData = new Uint8Array(await historyFile.arrayBuffer());
+    const payload = JSON.parse(
+      new TextDecoder().decode(historyData).replace(/^\uFEFF/, ''),
+    );
+    const history = importedHistory(payload);
+    const pictureCount = await restoreLocalPictures(history, async path => {
+      const file = byPath.get(path);
+      return file ? new Uint8Array(await file.arrayBuffer()) : null;
+    });
+    const folderName = rootPrefix.split('/').filter(Boolean).pop() || 'Extracted folder';
+    return {
+      source: `${folderName} folder`,
+      importType: 'folder',
+      recordCount: history.length,
+      pictureCount,
+      history,
+    };
+  }
+
+  async function parseImportFile(file) {
+    if (!file) throw new Error('No backup file selected');
+    if (file.size > 600 * 1024 * 1024)
+      throw new Error('Backup is larger than the 600 MB import limit');
+    const data = new Uint8Array(await file.arrayBuffer());
+    const isZip =
+      /\.zip$/i.test(file.name) ||
+      (data[0] === 0x50 && data[1] === 0x4b && data[2] === 0x03 && data[3] === 0x04);
+    let history;
+    let pictureCount = 0;
+    let importType = 'json';
+    if (!isZip) {
+      const text = new TextDecoder().decode(data).replace(/^\uFEFF/, '');
+      history = importedHistory(JSON.parse(text));
+      pictureCount = history.reduce(
+        (sum, item) =>
+          sum +
+          photosFor(item).filter(url => String(url).startsWith('data:image/'))
+            .length,
+        0,
+      );
+    } else {
+      importType = 'zip';
+      const entries = readStoredZip(data);
+      const historyPath = Array.from(entries.keys()).find(
+        path => path === 'history.json' || path.endsWith('/history.json'),
+      );
+      if (!historyPath) throw new Error('The ZIP does not contain history.json');
+      const payload = JSON.parse(
+        new TextDecoder().decode(entries.get(historyPath)).replace(/^\uFEFF/, ''),
+      );
+      history = importedHistory(payload);
+      pictureCount = await restoreLocalPictures(
+        history,
+        async path => entries.get(path) || null,
+      );
+    }
+    return {
+      source: file.name,
+      importType,
+      recordCount: history.length,
+      pictureCount,
+      history,
+    };
   }
 
   async function exportHistory(inputHistory, format) {
@@ -591,9 +911,14 @@
       backgroundFetchAttempts: 0,
       backgroundFetchSucceeded: 0,
       backgroundFetchFailed: 0,
+      binaryCacheHits: 0,
+      backgroundNetworkFetched: 0,
       directFallbackAttempts: 0,
       directFallbackSucceeded: 0,
       directFallbackFailed: 0,
+      localDataAttempts: 0,
+      localDataSucceeded: 0,
+      localDataFailed: 0,
       exportedAt,
       format,
     };
@@ -614,9 +939,14 @@
       backgroundAttempts: 0,
       backgroundSucceeded: 0,
       backgroundFailed: 0,
+      cacheHits: 0,
+      backgroundNetworkFetched: 0,
       directFallbackAttempts: 0,
       directFallbackSucceeded: 0,
       directFallbackFailed: 0,
+      localDataAttempts: 0,
+      localDataSucceeded: 0,
+      localDataFailed: 0,
     };
     const photoJobs = history.flatMap(item => {
       const profile = profileFor(item);
@@ -676,9 +1006,15 @@
     metadataSummary.backgroundFetchAttempts = fetchDiagnostics.backgroundAttempts;
     metadataSummary.backgroundFetchSucceeded = fetchDiagnostics.backgroundSucceeded;
     metadataSummary.backgroundFetchFailed = fetchDiagnostics.backgroundFailed;
+    metadataSummary.binaryCacheHits = fetchDiagnostics.cacheHits;
+    metadataSummary.backgroundNetworkFetched =
+      fetchDiagnostics.backgroundNetworkFetched;
     metadataSummary.directFallbackAttempts = fetchDiagnostics.directFallbackAttempts;
     metadataSummary.directFallbackSucceeded = fetchDiagnostics.directFallbackSucceeded;
     metadataSummary.directFallbackFailed = fetchDiagnostics.directFallbackFailed;
+    metadataSummary.localDataAttempts = fetchDiagnostics.localDataAttempts;
+    metadataSummary.localDataSucceeded = fetchDiagnostics.localDataSucceeded;
+    metadataSummary.localDataFailed = fetchDiagnostics.localDataFailed;
 
     if (format !== 'photos') {
       metadataSummary.archiveFileCount = files.length + 4;
@@ -704,6 +1040,30 @@
     };
   }
 
+  document.addEventListener('change', event => {
+    const input = event.target;
+    if (
+      !(input instanceof HTMLInputElement) ||
+      !['bi-history-import-file', 'bi-history-import-folder'].includes(input.id)
+    )
+      return;
+    const files = input.files;
+    if (!files?.length) return;
+    const isFolder = input.id === 'bi-history-import-folder';
+    const sourceName = isFolder
+      ? files[0]?.webkitRelativePath?.split('/')[0] || 'folder'
+      : files[0].name;
+    post(EXPORT_PROGRESS, { message: `Reading ${sourceName}…` });
+    (isFolder ? parseImportFolder(files) : parseImportFile(files[0]))
+      .then(result => post(IMPORT_READY, result))
+      .catch(err => {
+        input.value = '';
+        post(IMPORT_ERROR, {
+          message: err?.message ? `Import failed: ${err.message}` : 'Import failed',
+        });
+      });
+  });
+
   window.addEventListener('message', event => {
     if (event.source !== window) return;
     const msg = event.data;
@@ -716,28 +1076,77 @@
           post(ERROR, { message: err.message || 'History load failed' });
           return;
         }
-        post(LOADED, { history: Array.isArray(data[KEY]) ? data[KEY] : [] });
+        const stored = Array.isArray(data[KEY]) ? data[KEY] : [];
+        migrateBase64History(stored)
+          .then(result => {
+            const finish = () => {
+              post(LOADED, { history: result.history });
+              if (result.changed) post(HISTORY_MIGRATED, { history: result.history });
+              warmHistoryPhotos(result.history);
+              refreshCacheStats();
+            };
+            if (!result.changed) {
+              finish();
+              return;
+            }
+            chrome.storage.local.set({ [KEY]: result.history }, finish);
+          })
+          .catch(error => post(ERROR, { message: error?.message || 'History migration failed' }));
       });
     } else if (msg.type === SAVE) {
       const history = Array.isArray(msg.history) ? msg.history : [];
-      chrome.storage.local.set({ [KEY]: history }, () => {
-        const err = chrome.runtime.lastError;
-        if (err) {
-          post(ERROR, { message: err.message || 'History save failed' });
-          return;
-        }
-        post(SAVED, { count: history.length });
-      });
+      migrateBase64History(history)
+        .then(result => {
+          chrome.storage.local.set({ [KEY]: result.history }, () => {
+            const err = chrome.runtime.lastError;
+            if (err) {
+              post(ERROR, { message: err.message || 'History save failed' });
+              return;
+            }
+            if (result.changed) post(HISTORY_MIGRATED, { history: result.history });
+            post(SAVED, { count: result.history.length });
+            warmHistoryPhotos(result.history);
+          });
+        })
+        .catch(error => post(ERROR, { message: error?.message || 'History migration failed' }));
+    } else if (msg.type === CACHE_RESOLVE) {
+      const key = String(msg.key || '');
+      if (!key) return;
+      workerRequest({ type: CACHE_GET, key })
+        .then(response =>
+          post(CACHE_RESOLVED, {
+            key,
+            dataUrl: `data:${response.contentType || 'image/jpeg'};base64,${response.dataBase64}`,
+          }),
+        )
+        .catch(() => post(CACHE_RESOLVED, { key, dataUrl: '' }));
+    } else if (msg.type === CACHE_STATS) {
+      refreshCacheStats();
+    } else if (msg.type === CACHE_CLEAR) {
+      workerRequest({ type: CACHE_CLEAR })
+        .then(() => {
+          warmedPhotoKeys.clear();
+          refreshCacheStats();
+        })
+        .catch(error => post(ERROR, { message: error?.message || 'Photo cache clear failed' }));
     } else if (msg.type === EXPORT) {
       const history = Array.isArray(msg.history) ? msg.history : [];
       const format = ['zip', 'photos', 'json', 'csv'].includes(msg.format)
         ? msg.format
         : 'zip';
       exportHistory(history, format)
-        .then(result => post(EXPORT_DONE, result))
-        .catch(err => post(EXPORT_ERROR, {
-          message: err?.message ? `Export failed: ${err.message}` : 'Export failed',
-        }));
+        .then(result => {
+          if (!msg.silent) post(EXPORT_DONE, result);
+        })
+        .catch(err => {
+          if (msg.silent) {
+            console.warn('[BeeSpy import] safety backup failed', err);
+          } else {
+            post(EXPORT_ERROR, {
+              message: err?.message ? `Export failed: ${err.message}` : 'Export failed',
+            });
+          }
+        });
     }
   });
 })();

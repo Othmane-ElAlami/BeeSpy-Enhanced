@@ -33,7 +33,11 @@ This version keeps the original Bumble Web queue visibility idea and adds the fe
 | **Persistent history** | Swipe history is saved in extension storage and remains until you delete records or clear extension data. |
 | **Rich history records** | History stores parsed profile details, raw payload data where available, photo URLs, vote labels, timestamps, and per-record delete controls. |
 | **History tools** | Search, filter, sort, and select saved swipes by vote, verification, prior vote, fit, date, or name. |
+| **Compact History UI** | Keep search and profile summaries visible while filters, backup tools, profile details, notes, and tags stay in expandable drawers until needed. |
 | **Complete exports** | Export selected or filtered history as JSON, CSV, a photos-only ZIP, or a complete offline ZIP with metadata, an HTML index, and downloaded pictures. |
+| **Binary photo cache** | Cache each unique History picture once as a binary IndexedDB record and reuse it for later exports without repeated network requests or base64 growth in History JSON. |
+| **Backup restore** | Preview and merge or replace History from BeeSpy JSON, complete ZIP backups, or extracted export folders, including locally archived pictures. |
+| **Personal organization** | Favorite profiles and add private notes or comma-separated custom tags that remain searchable and exportable. |
 | **Photos** | Profile cards include a gallery. Thumbnails switch the in-card preview, and the larger preview opens the full-size image. |
 | **Full-size display** | Profile images use contained sizing so clicked/expanded previews preserve the photo ratio instead of forcing aggressive crops. |
 | **Interests and prompts** | Captures interests, hobbies, badges, and numeric Bumble prompt answers instead of treating prompt IDs as unknown fields. |
@@ -99,11 +103,15 @@ History is designed as a long-term archive:
 - Each swipe stores the profile snapshot, vote, timestamp, parsed fields, raw payload data where available, and photo URLs.
 - Individual records can be deleted, or the full history can be cleared.
 - History can be searched, filtered by vote and profile attributes, sorted, and selectively exported.
+- Favorites, private notes, and custom tags are stored with each history record and included in backup formats.
+- JSON, complete ZIP backups, and extracted export folders can be previewed, merged without duplicate record IDs, or restored as a replacement after an automatic safety backup. Standalone JSON restores metadata; ZIP or folder import also restores picture bytes.
 - A complete ZIP contains schema-versioned `history.json`, analysis-ready `history.csv`, a searchable offline `index.html`, actual downloaded picture files, and a concise export summary.
 - Bumble photo URL variants are deduplicated by photo identity before download, with the highest-resolution available rendition preferred.
 - Picture downloads run through the extension background worker to avoid page-level CORS restrictions, with a direct fallback and transport diagnostics in the summary.
 
-Photo data is stored as Bumble-provided URLs/templates until you export it. Complete and photos-only ZIP exports download one best-quality file per unique photo so the exported copies remain available offline. If Bumble has already invalidated a URL, the metadata remains and `export-summary.txt` reports unavailable-picture counts by profile without dumping long signed URLs.
+History keeps lightweight Bumble URLs while an extension-owned IndexedDB cache stores one binary copy of each unique picture in the background. Later exports read the cache first and fetch only missing pictures. ZIP/folder imports go directly into this binary cache, and older imported base64 records migrate automatically to compact `beespy-cache:` references. This avoids repeated requests, base64 size overhead, and rewriting image data whenever History metadata changes. The History tab shows cache count/size and provides an explicit clear-cache control.
+
+Complete and photos-only ZIP exports still include ordinary image files for portable offline backups. If a picture is neither cached nor available from Bumble, `export-summary.txt` reports it by profile without dumping long signed URLs.
 
 ---
 
@@ -154,7 +162,11 @@ When pulling future updates, refresh the unpacked extension from the same extens
 | **Find saved swipes** | Search History, filter by vote / voted / verified / fit, and sort by date, name, or fit |
 | **Export history** | Optionally select shown records, choose complete ZIP with pictures, photos ZIP, JSON, or CSV, then click `Export` |
 | **Expand a profile** | Click a card header |
+| **Enlarge a picture** | Click a queue or History picture to open the same-page viewer; click outside it or press `Esc` to close |
 | **Expand bio/prompts** | Click a compact prose block |
+| **Organize History** | Use the star, tags, and private notes on each saved profile; filter with `Favorites` |
+| **Restore History** | Import JSON/ZIP, or choose `Import extracted folder` for an unpacked export with pictures; review the preview, then merge or replace |
+| **Inspect photo cache** | History shows cached picture count and size; use `Clear cache` only when you intentionally want to remove locally stored picture binaries |
 
 Keyboard shortcuts:
 
