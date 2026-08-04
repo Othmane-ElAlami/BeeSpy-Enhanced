@@ -1,5 +1,27 @@
+# OS
 .DS_Store
+
+# Logs & Archives
 *.log
 *.zip
+
+# Node
 node_modules/
+
+# Local tooling
 .claude/
+
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated experiment output
+tests/phase*-output.txt
+
+# BeeSpy Local Data & Caches
+BeeSpy-history-*
+**/photo-cache/
+**/beespy-photo-cache/
