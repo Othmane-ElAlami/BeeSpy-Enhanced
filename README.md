@@ -26,10 +26,11 @@ This version keeps the original Bumble Web queue visibility idea and adds the fe
 | Area | BeeSpy Enhanced adds |
 |---|---|
 | **Browser support** | README and install flow now target Chromium browsers, including Chrome, Edge, Brave, Opera, and Vivaldi. |
-| **Source install** | Clone the repository and load it unpacked so you work directly from the source. |
-| **Tabbed UI** | Dedicated `Queue`, `Rules`, `History`, and `Fields` tabs so each feature has its own space. |
+| **Source install** | Clone the repository, build the explicit production file set with the included PowerShell packer, and load that output unpacked. |
+| **Tabbed UI** | Dedicated `Queue`, `AI`, `Rules`, `History`, and `Fields` tabs so each feature has its own space. |
 | **Queue controls** | Search and filter chips keep the visible stack in Bumble's real queue order. |
 | **Preference rules** | Fit scoring for voted, verified, age, distance, photo count, location, height, intent, drinking, smoking, kids, exercise, education, required keywords, and blocked words. |
+| **Face-only AI auto-swipe** | Learns Like/Super vs Pass patterns from saved History and locally detected face crops, shows a calibrated prediction for the current profile, and activates Bumble's visible controls only for high-confidence decisions. |
 | **Persistent history** | Swipe history is saved in extension storage and remains until you delete records or clear extension data. |
 | **Rich history records** | History stores parsed profile details, raw payload data where available, photo URLs, vote labels, timestamps, and per-record delete controls. |
 | **History tools** | Search, filter, sort, and select saved swipes by vote, verification, prior vote, fit, date, or name. |
@@ -94,6 +95,33 @@ Comma-separated text rules match any listed term.
 
 ---
 
+## Local AI Auto-Swipe
+
+Open the dedicated `AI` tab. The profile model becomes available after at least 20 unique manual or explicitly corrected swipes, including at least 5 likes and 5 passes. That trained profile model can run auto-swipe on its own. A face model that clears its separate validation gate becomes an additional decision signal; a weaker face model is ignored rather than becoming a permanent lockout.
+
+- Training and predictions run entirely in the browser. BeeSpy does not upload History, pictures, or model data and does not call an AI service.
+- The model uses up to the 2,000 most recent unique Like/Super and Pass labels plus ordinary profile and lifestyle signals. It intentionally excludes names, IDs, raw payloads, personal notes, and the dedicated gender, religion, and politics fields.
+- A bundled MediaPipe BlazeFace detector finds faces on-device. BeeSpy chooses the largest face above its confidence and size gates, applies a small face margin, and analyzes only that crop. Photos without a reliable face are skipped; there is no whole-picture fallback.
+- A second on-device classifier learns visual preferences from compact descriptors of up to two saved face crops per profile. Image bytes and URLs never enter the preference model: a temporary 64×64 face crop becomes 240 illumination-normalized structure, texture, edge, and broad-color measurements, then only that non-reversible vector is retained.
+- Training is fast because BeeSpy learns a 20-component PCA projection from the training side of each validation fold, then fits a class-balanced logistic classifier with L2 `0.035`. The bundled detector is already trained to locate faces; BeeSpy trains only this small personal Like/Pass layer and reuses already-extracted descriptors.
+- Uneven vote totals are expected. During face-model fitting, Likes and Passes receive equal total weight, and validation uses balanced accuracy (the average of Like recall and Pass recall). A history such as 69 Likes and 233 Passes does not need to be made even, although at least 5 clear-face examples are still required on each side.
+- The AI tab reports mean balanced face accuracy across five fixed 3-fold held-out runs, including the observed range. At least 65% is required before face evidence can influence an automatic decision. Below that gate, face scores are ignored and auto-swipe uses only sufficiently confident learned profile signals. This validation number is not a match rate or a guarantee for the next profile.
+- BeeSpy does not claim one overall accuracy number for the combined model. The confidence beside a current profile is the model's certainty between the learned Like and Pass patterns for that decision, not the probability of receiving a match.
+- When the face model is validated, every automatic decision requires the current profile's detected face to independently support the same Like or Pass direction at the configured confidence threshold. When the face model is below its validation gate, it is excluded entirely and the profile model must independently cross the configured confidence threshold; conflicting or uncertain profile evidence still pauses for manual review.
+- Automatic swipes are excluded from future training so the model cannot reinforce its own mistakes. The confirmed swipe log provides `Teach AI: should Pass/Like`; that explicit correction becomes a training label without rewriting the actual Bumble vote.
+- The current profile gets a visible `AI Like`, `AI Pass`, or `AI Review` insight with its confidence or validation reason; full model controls stay in the AI tab.
+- The AI tab keeps a persistent, capped log of the latest 100 Bumble-confirmed auto-swipes. Each entry shows `Right · Like` or `Left · Pass`, profile, time, confidence, threshold, and up to three plain-language reasons. Script attempts are not logged as successful swipes until Bumble's outgoing vote confirms them.
+- Clearing the AI swipe log removes only the stored AI-decision explanations from History; the underlying swipe records remain intact.
+- Auto-swipe is off after every page load and requires a confirmation each time it starts.
+- Bumble rejects script-created clicks. BeeSpy therefore uses Chromium's local `debugger` permission only while delivering the confirmed click to the visible Like or Pass control, then immediately detaches. It does not inspect other tabs, page traffic, or DevTools data through that permission.
+- Only calibrated predictions above the chosen confidence threshold are actioned. Conflicting evidence or an uncertain profile pauses the mode for manual review.
+- The mode also stops when the browser tab is hidden, the AI tab is left, the panel is collapsed, the session limit is reached, the Like quota is exhausted, Bumble's native control cannot be found, or Bumble does not confirm the vote.
+- A configurable delay and session limit keep the mode bounded. Use automation responsibly and follow Bumble's current terms and limits.
+
+The face model learns broad local appearance patterns from compact descriptors. It does not recognize identity, compare biometric identities, infer protected traits, label religion or religious clothing, analyze the surrounding scene or body, or retain reconstructable image pixels. Face-only descriptor versioning automatically invalidates older whole-picture descriptors so they are rebuilt from the saved local photos after the extension reloads.
+
+---
+
 ## History
 
 History is designed as a long-term archive:
@@ -134,11 +162,11 @@ Complete and photos-only ZIP exports still include ordinary image files for port
    | Opera | `opera://extensions/` |
 
 3. Enable **Developer mode**.
-4. Click **Load unpacked**.
-5. Select the cloned `BeeSpy-Enhanced` folder.
+4. In PowerShell, run `./tools/pack-extension.ps1` from the cloned folder.
+5. Click **Load unpacked** and select `dist/BeeSpy`. The generated `dist/BeeSpy.zip` contains the same explicit production file set for archival or distribution.
 6. Navigate to Bumble Web and open the swipe page.
 
-When pulling future updates, refresh the unpacked extension from the same extensions page.
+When pulling future updates, rerun the packer and refresh the unpacked extension from the same extensions page.
 
 ---
 
@@ -153,9 +181,11 @@ When pulling future updates, refresh the unpacked extension from the same extens
 | **Toggle privacy mode** | Click the crossed-eye icon |
 | **Toggle dark mode** | Click the sun / moon icon |
 | **Adjust font size** | Click `A-` or `A+` |
-| **Use feature tabs** | Switch between `Queue`, `Rules`, `History`, and `Fields` |
+| **Use feature tabs** | Switch between `Queue`, `AI`, `Rules`, `History`, and `Fields` |
+| **Inspect a queue profile** | Click its compact card to expand pictures and full profile details; click again to collapse it |
 | **Search the queue** | Open `Queue` and type in `Search` |
 | **Filter the queue** | Use the `Voted`, `Verified`, and `Fit` chips |
+| **Use AI auto-swipe** | Open `AI`, review the training measurements and current prediction, set confidence/delay/session limit, then click `Start` and `Confirm` within 10 seconds; open `Confirmed swipe log` afterward to audit every verified direction and reason |
 | **Set preference rules** | Open `Rules` and set fit score, age, distance, location, height, lifestyle, education, keyword, and dealbreaker settings |
 | **Inspect unknown fields** | Open `Fields` to review unclassified payload fields |
 | **View saved swipes** | Open `History`; inspect records, delete one, or clear all |
@@ -187,9 +217,11 @@ Keyboard shortcuts:
 
 Bumble Web communicates with its backend through `XMLHttpRequest` calls to `/mwebapi.phtml` using the `badoo.bma.BadooMessage` RPC protocol.
 
-The extension runs `content.js` in the page's main world so it can wrap `XMLHttpRequest` and `JSON.parse` at the same JavaScript level as Bumble Web. It reads incoming encounter batches, outgoing vote requests, profile fields, quota fields, photos, and feature flags.
+The extension runs `ai-model.js` and `content.js` in the page's main world. `content.js` wraps `XMLHttpRequest` and `JSON.parse` at the same JavaScript level as Bumble Web so it can read incoming encounter batches, outgoing vote requests, profile fields, quota fields, photos, and feature flags. `ai-model.js` trains a local classifier from the saved swipe labels without making network requests.
 
-It also runs isolated helper scripts for update checks and persistent history storage because those need extension APIs such as `chrome.runtime` and `chrome.storage.local`.
+When auto-swipe is explicitly started, BeeSpy locates Bumble's visible Like or Pass control and asks the background worker to deliver one trusted Chromium input click at that control's viewport coordinates. The worker validates that the request came from a Bumble tab, attaches only for the click, and immediately detaches. BeeSpy then waits to observe Bumble's normal outgoing vote request before continuing. It does not construct or replay Bumble API requests.
+
+It also runs isolated helper scripts for update checks, persistent history storage, trusted-input requests, photo decoding, and visual descriptors because those need extension APIs such as `chrome.runtime` and `chrome.storage.local`. The visual extractor reuses BeeSpy's existing permission-bounded Bumble photo fetch/cache path and adds no photo or non-Bumble host permissions.
 
 These changes are local to your browser session. Requests are not modified on the wire.
 

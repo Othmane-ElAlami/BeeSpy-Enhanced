@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BeeSpy face detector harness</title>
+  <script>
+    window.__BEESPY_TEST__ = true;
+  </script>
+  <script src="/face-detector.js"></script>
+</head>
+<body>
+  <h1>BeeSpy face detector harness</h1>
+  <input id="picture" type="file" accept="image/*">
+  <output id="result" data-status="waiting">Waiting</output>
+  <canvas id="crop" width="128" height="128"></canvas>
+  <script>
+    document.querySelector("#picture").addEventListener("change", async (event) => {
+      const result = document.querySelector("#result");
+      const file = event.target.files?.[0];
+      if (!file) return;
+      result.dataset.status = "running";
+      result.textContent = "Detecting";
+      let source;
+      try {
+        const crop = new URLSearchParams(location.search)
+          .get("crop")
+          ?.split(",")
+          .map(Number);
+        source = crop?.length === 4 && crop.every(Number.isFinite)
+          ? await createImageBitmap(file, crop[0], crop[1], crop[2], crop[3])
+          : await createImageBitmap(file);
+        const face = await window.BeeSpyFaceDetector.detect(source);
+        if (!face) {
+          result.dataset.status = "no-face";
+          result.textContent = "PASS · no reliable face";
+          return;
+        }
+        const context = document.querySelector("#crop").getContext("2d");
+        context.drawImage(
+          source,
+          face.sourceX,
+          face.sourceY,
+          face.sourceWidth,
+          face.sourceHeight,
+          0,
+          0,
+          128,
+          128,
+        );
+        result.dataset.status = "face";
+        result.textContent = `PASS · face ${Math.round(face.confidence * 100)}% · ${face.faceCount} reliable`;
+      } catch (error) {
+        result.dataset.status = "error";
+        result.textContent = `FAIL · ${error?.message || error}`;
+      } finally {
+        source?.close?.();
+      }
+    });
+  </script>
+</body>
+</html>

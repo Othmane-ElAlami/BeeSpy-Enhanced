@@ -14,6 +14,7 @@
   const CACHE_WARM = '__beespy_photo_cache_warm__';
   const CACHE_STATS = '__beespy_photo_cache_stats__';
   const CACHE_CLEAR = '__beespy_photo_cache_clear__';
+  const TRUSTED_CLICK_REQUEST = '__beespy_trusted_click_request__';
   const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
   const DB_NAME = 'beespy-photo-cache';
   const DB_VERSION = 1;
@@ -254,7 +255,97 @@
     return { ok: true, cached, fetched, failed };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  function debuggerOperation(operation) {
+    return new Promise((resolve, reject) => {
+      operation(result => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message || 'Debugger operation failed'));
+        else resolve(result);
+      });
+    });
+  }
+
+  function allowedBumbleTab(sender) {
+    try {
+      const host = new URL(sender?.tab?.url || '').hostname.toLowerCase();
+      return host === 'bumble.com' || host.endsWith('.bumble.com');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function trustedClick(message, sender) {
+    const tabId = Number(sender?.tab?.id);
+    const x = Number(message?.x);
+    const y = Number(message?.y);
+    if (
+      !Number.isInteger(tabId) ||
+      !allowedBumbleTab(sender) ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      x < 0 ||
+      y < 0
+    ) {
+      return { ok: false, message: 'Trusted click request was rejected' };
+    }
+
+    const target = { tabId };
+    let attached = false;
+    try {
+      await debuggerOperation(done => chrome.debugger.attach(target, '1.3', done));
+      attached = true;
+      await debuggerOperation(done =>
+        chrome.debugger.sendCommand(target, 'Page.bringToFront', {}, done),
+      );
+      await debuggerOperation(done =>
+        chrome.debugger.sendCommand(
+          target,
+          'Input.dispatchMouseEvent',
+          { type: 'mouseMoved', x, y, button: 'none', buttons: 0 },
+          done,
+        ),
+      );
+      await debuggerOperation(done =>
+        chrome.debugger.sendCommand(
+          target,
+          'Input.dispatchMouseEvent',
+          { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 },
+          done,
+        ),
+      );
+      await debuggerOperation(done =>
+        chrome.debugger.sendCommand(
+          target,
+          'Input.dispatchMouseEvent',
+          { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 },
+          done,
+        ),
+      );
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error?.message || 'Trusted Bumble click failed',
+      };
+    } finally {
+      if (attached) {
+        try {
+          await debuggerOperation(done => chrome.debugger.detach(target, done));
+        } catch (_) {}
+      }
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === TRUSTED_CLICK_REQUEST) {
+      trustedClick(message, sender).then(sendResponse).catch(error =>
+        sendResponse({
+          ok: false,
+          message: error?.message || 'Trusted Bumble click failed',
+        }),
+      );
+      return true;
+    }
     if (message?.type === FETCH_PHOTO) {
       fetchPhoto(message.url, message.key)
         .then(sendResponse)

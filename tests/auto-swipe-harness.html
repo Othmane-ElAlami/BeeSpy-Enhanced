@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BeeSpy AI auto-swipe harness</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    body { min-height: 100vh; margin: 0; padding: 24px; background: #f5f5f5; font: 16px system-ui; }
+    .native-actions { display: flex; gap: 12px; }
+    .native-actions button { padding: 12px 18px; }
+  </style>
+  <script>
+    window.__BEESPY_TEST__ = true;
+    const includeSyntheticVisual = !new URLSearchParams(location.search).has("no-visual");
+
+    function syntheticVisual(liked, index) {
+      return {
+        version: "beespy-face-visual-v3",
+        vector: Array.from({ length: 240 }, (_, dimension) =>
+          liked
+            ? 175 + ((dimension * 7 + index) % 65)
+            : 15 + ((dimension * 5 + index) % 65),
+        ),
+        photoCount: 2,
+      };
+    }
+
+    function syntheticProfile(kind, index) {
+      const liked = kind === "like";
+      const profile = {
+        userId: `${kind}-${index}`,
+        name: liked ? `Liked ${index}` : `Passed ${index}`,
+        age: liked ? 29 : 42,
+        distanceKm: liked ? 4 : 31,
+        photoCount: liked ? 5 : 1,
+        verified: liked,
+        hasUserVoted: liked,
+        lookingFor: liked ? "Relationship" : "Something casual",
+        interests: liked ? "Hiking jazz museums" : "Nightclubs crypto",
+        about: liked ? "Weekend trails and live music" : "Always trading",
+        prompts: [{ q: "Perfect Sunday", a: liked ? "A mountain walk" : "Charts" }],
+      };
+      if (includeSyntheticVisual)
+        profile.visualFeatures = syntheticVisual(liked, index);
+      return profile;
+    }
+
+    const modelHistory = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        id: `liked-${index}`,
+        userId: `liked-${index}`,
+        vote: index === 0 ? 7 : 2,
+        at: 2000 + index,
+        profile: syntheticProfile("like", index),
+      })),
+      ...Array.from({ length: 20 }, (_, index) => ({
+        id: `passed-${index}`,
+        userId: `passed-${index}`,
+        vote: 3,
+        at: 1000 + index,
+        profile: syntheticProfile("pass", index),
+      })),
+    ];
+    localStorage.setItem("bi-history", JSON.stringify(modelHistory));
+    localStorage.setItem("bi-auto-swipe-settings", JSON.stringify({
+      confidence: 80,
+      delaySeconds: 2,
+      maxActions: 1,
+    }));
+
+    function vote(value) {
+      const personId = window.__beeSpy?.order?.[0];
+      if (!personId) return;
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/mwebapi.phtml");
+      xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.send(JSON.stringify({
+        "$gpb": "badoo.bma.BadooMessage",
+        body: [{
+          message_type: 80,
+          server_encounters_vote: {
+            person_id: personId,
+            vote: value,
+            vote_source: 1,
+            game_mode: 0,
+          },
+        }],
+      }));
+    }
+  </script>
+</head>
+<body>
+  <h1>BeeSpy AI auto-swipe harness</h1>
+  <p>Local synthetic profiles only.</p>
+  <div class="native-actions">
+    <button type="button" data-qa-role="encounters-action-dislike" data-vote="3">Pass</button>
+    <button type="button" data-qa-role="encounters-action-like" data-vote="2">Like</button>
+  </div>
+  <script>
+    window.__testGestureActivations = 0;
+    document.querySelectorAll(".native-actions button").forEach((button) => {
+      let pointerDownAt = 0;
+      let pointerUpAt = 0;
+      button.addEventListener("pointerdown", () => {
+        pointerDownAt = performance.now();
+      });
+      button.addEventListener("pointerup", () => {
+        pointerUpAt = performance.now();
+      });
+      button.addEventListener("click", (event) => {
+        const completeGesture =
+          pointerDownAt > 0 &&
+          pointerUpAt >= pointerDownAt &&
+          performance.now() - pointerUpAt < 1000;
+        pointerDownAt = 0;
+        pointerUpAt = 0;
+        if (!completeGesture) {
+          event.preventDefault();
+          return;
+        }
+        window.__testGestureActivations++;
+        vote(Number(button.dataset.vote));
+      });
+    });
+  </script>
+  <script src="/ai-model.js"></script>
+  <script src="/content.js"></script>
+  <script>
+    const queuedProfile = new URLSearchParams(location.search).has("uncertain")
+      ? {
+          ...syntheticProfile("pass", 99),
+          age: 29,
+          distanceKm: 4,
+          photoCount: 5,
+          verified: true,
+          hasUserVoted: true,
+          lookingFor: "Relationship",
+        }
+      : syntheticProfile("like", 99);
+    queuedProfile.userId = "queue-like-99";
+    queuedProfile.name = "Synthetic Current";
+    queuedProfile.photos = [];
+    queuedProfile.prompts = queuedProfile.prompts || [];
+    queuedProfile.extras = [];
+    queuedProfile.profileFields = [];
+    queuedProfile.albums = [];
+    window.__beeSpy.store.set(queuedProfile.userId, queuedProfile);
+    window.__beeSpy.order.push(queuedProfile.userId);
+    const queueMarker = document.createElement("div");
+    queueMarker.dataset.qaRole = "encounters-user";
+    document.body.appendChild(queueMarker);
+  </script>
+</body>
+</html>

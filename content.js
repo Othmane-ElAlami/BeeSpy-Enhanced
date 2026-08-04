@@ -20,8 +20,16 @@
 (function () {
   "use strict";
 
-  // Only activate on bumble.com domains (with or without subdomain)
-  if (!/(?:^|\.)bumble\.com$/.test(window.location.hostname)) return;
+  // Only activate on Bumble. The explicit localhost flag supports the checked-in
+  // integration harness without widening the extension's manifest matches.
+  const isLocalTestHarness =
+    window.__BEESPY_TEST__ === true &&
+    /^(?:localhost|127\.0\.0\.1)$/.test(window.location.hostname);
+  if (
+    !/(?:^|\.)bumble\.com$/.test(window.location.hostname) &&
+    !isLocalTestHarness
+  )
+    return;
 
   // ── Config ────────────────────────────────────────────────────────────────
   const PANEL_ID = "bi-panel";
@@ -40,6 +48,7 @@
   const STORAGE_PRIVACY = "bi-privacy-mode";
   const STORAGE_TAB = "bi-active-tab";
   const STORAGE_HISTORY_FILTERS = "bi-history-filters";
+  const STORAGE_AUTO_SWIPE_SETTINGS = "bi-auto-swipe-settings";
 
   const MSG_HISTORY_LOAD = "__beespy_history_load__";
   const MSG_HISTORY_LOADED = "__beespy_history_loaded__";
@@ -58,6 +67,9 @@
   const MSG_CACHE_STATUS = "__beespy_cache_status__";
   const MSG_CACHE_STATS = "__beespy_photo_cache_stats__";
   const MSG_CACHE_CLEAR = "__beespy_photo_cache_clear__";
+  const MSG_VISUAL_TRAIN = "__beespy_visual_train__";
+  const MSG_VISUAL_PROGRESS = "__beespy_visual_progress__";
+  const MSG_VISUAL_RESULTS = "__beespy_visual_results__";
   const CACHE_REF = "beespy-cache:";
   const CACHE_PLACEHOLDER =
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='320' viewBox='0 0 240 320'%3E%3Crect width='240' height='320' fill='%231a1a22'/%3E%3Ccircle cx='120' cy='145' r='28' fill='none' stroke='%2350506a' stroke-width='5'/%3E%3Cpath d='M92 190h56' stroke='%2350506a' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E";
@@ -70,10 +82,16 @@
   const PANEL_MAX_WIDTH = 560;
   const PANEL_MIN_HEIGHT = 160;
   const PANEL_MODES = ["floating", "docked", "compact"];
-  const PANEL_TABS = ["queue", "rules", "history", "fields"];
-  const APP_VERSION = "1.4.1";
+  const PANEL_TABS = ["queue", "ai", "rules", "history", "fields"];
+  const APP_VERSION = "1.6.0";
   const ACTION_FLASH_MS = 850;
+  const AUTO_SWIPE_ACK_TIMEOUT_MS = 12000;
+  const AUTO_SWIPE_RETRY_MS = 2400;
+  const AUTO_SWIPE_MIN_GAP_MS = 1800;
+  const AUTO_SWIPE_LOG_LIMIT = 100;
   const VOTE_REPORTED = "reported";
+  const MSG_TRUSTED_CLICK_REQUEST = "__beespy_trusted_click_request__";
+  const MSG_TRUSTED_CLICK_RESULT = "__beespy_trusted_click_result__";
 
   const DEFAULT_FILTERS = {
     voted: false,
@@ -112,6 +130,12 @@
     includeText: "",
     excludeText: "",
     noSmoking: false,
+  };
+
+  const DEFAULT_AUTO_SWIPE_SETTINGS = {
+    confidence: 80,
+    delaySeconds: 3,
+    maxActions: 20,
   };
 
   const PREF_INPUTS = [
@@ -317,11 +341,28 @@
     STORAGE_HISTORY_FILTERS,
     DEFAULT_HISTORY_FILTERS,
   );
+  let autoSwipeSettings = _sanitizeAutoSwipeSettings(
+    _loadObject(
+      localStorage,
+      STORAGE_AUTO_SWIPE_SETTINGS,
+      DEFAULT_AUTO_SWIPE_SETTINGS,
+    ),
+  );
   let selectedHistoryIds = new Set();
   let exportInProgress = false;
   let pendingImport = null;
   const cachedPhotoData = new Map();
   const requestedCachedPhotos = new Set();
+  const visualFeatureCache = new Map();
+  const requestedVisualJobs = new Set();
+  const visualTrainingState = {
+    active: false,
+    requestId: "",
+    done: 0,
+    total: 0,
+    failed: 0,
+    errors: [],
+  };
   let photoCacheStats = { count: 0, bytes: 0 };
   let panelMode = PANEL_MODES.includes(localStorage.getItem(STORAGE_MODE))
     ? localStorage.getItem(STORAGE_MODE)
@@ -334,6 +375,18 @@
   let quotaMax = null; // highest quota seen = daily total
   let shortcutsAttached = false;
   const removalTimers = new Map();
+  let aiModelCache = null;
+  const autoSwipeState = {
+    enabled: false,
+    actions: 0,
+    timer: null,
+    ackTimer: null,
+    pending: null,
+    lastActionAt: 0,
+    confirmUntil: 0,
+    status: "Off",
+    logs: [],
+  };
   const diagnostics = {
     apiSeen: false,
     lastApiAt: null,
@@ -504,7 +557,35 @@
   function _recordOutgoingVote(vote) {
     const personId = _personId(vote.person_id);
     const voteValue = _voteValue(vote.vote);
-    const normalizedVote = { ...vote, person_id: personId, vote: voteValue };
+    const pendingAutoSwipe = autoSwipeState.pending;
+    let confirmedAutoSwipeLog = null;
+    if (
+      pendingAutoSwipe &&
+      _samePersonId(pendingAutoSwipe.personId, personId)
+    ) {
+      if (autoSwipeState.timer) clearTimeout(autoSwipeState.timer);
+      if (autoSwipeState.ackTimer) clearTimeout(autoSwipeState.ackTimer);
+      autoSwipeState.timer = null;
+      autoSwipeState.ackTimer = null;
+      autoSwipeState.pending = null;
+      if (pendingAutoSwipe.phase === "clicked") {
+        autoSwipeState.actions++;
+        autoSwipeState.status = `${_voteLabel(voteValue)} sent · ${autoSwipeState.actions}/${autoSwipeSettings.maxActions}`;
+        confirmedAutoSwipeLog = _appendAutoSwipeLog(
+          pendingAutoSwipe,
+          voteValue,
+        );
+      } else {
+        autoSwipeState.status = "Manual swipe detected · continuing";
+      }
+    }
+    const normalizedVote = {
+      ...vote,
+      person_id: personId,
+      vote: voteValue,
+      aiDecision: confirmedAutoSwipeLog,
+      decisionSource: confirmedAutoSwipeLog ? "auto-swipe" : "manual",
+    };
     const p = _storedProfile(personId);
     if (p) p.myVote = voteValue;
     _addHistory(p, normalizedVote);
@@ -563,7 +644,10 @@
     // Clearing would wipe profiles the user hasn't swiped yet.
     // _parseResult deduplicates via order.includes() check.
     results.forEach(_parseResult);
-    if (order.length > 0) renderPanel();
+    if (order.length > 0) {
+      renderPanel();
+      window.setTimeout(_requestVisualTraining, 0);
+    }
   }
 
   function _storedProfile(personId) {
@@ -729,6 +813,8 @@
       profileFields: _safeJsonClone(u.profile_fields || []),
       albums: _safeJsonClone(u.albums || []),
       raw: _safeJsonClone(result),
+      visualFeatures:
+        visualFeatureCache.get(userId) || prev?.visualFeatures || null,
     });
 
     if (!order.some((id) => _samePersonId(id, userId))) order.push(userId);
@@ -1270,29 +1356,41 @@
       profileFields: _safeJsonClone(profile.profileFields || []),
       albums: _safeJsonClone(profile.albums || []),
       raw: _safeJsonClone(profile.raw || null),
+      visualFeatures:
+        profile.visualFeatures || visualFeatureCache.get(_personId(profile.userId)) || null,
     };
   }
 
   function _saveHistory() {
-    try {
-      localStorage.setItem(STORAGE_HISTORY, JSON.stringify(history));
-      sessionStorage.removeItem(STORAGE_HISTORY_LEGACY);
-      window.postMessage({ type: MSG_HISTORY_SAVE, history }, "*");
-      return true;
-    } catch (err) {
-      diagnostics.lastError = "History storage is full";
-      _warn("history save failed:", err?.message || err);
-      window.postMessage({ type: MSG_HISTORY_SAVE, history }, "*");
-      return false;
+    _invalidateAIModel();
+    let fallbackSaved = diagnostics.historyStorage === "extension";
+    if (diagnostics.historyStorage !== "extension") {
+      try {
+        localStorage.setItem(STORAGE_HISTORY, JSON.stringify(history));
+        sessionStorage.removeItem(STORAGE_HISTORY_LEGACY);
+        fallbackSaved = true;
+      } catch (_) {
+        // The extension archive uses chrome.storage.local + unlimitedStorage.
+        // A full page-local fallback must not turn a successful archive save
+        // into a recurring Edge extension error.
+        fallbackSaved = false;
+      }
     }
+    window.postMessage({ type: MSG_HISTORY_SAVE, history }, "*");
+    return fallbackSaved;
   }
 
   function _addHistory(profile, vote) {
     const personId = _personId(vote.person_id);
     const voteValue = _voteValue(vote.vote);
     const snapshot = _historyProfileSnapshot(profile);
+    const id = `${personId}-${Date.now()}`;
+    const aiDecision = vote.aiDecision
+      ? _safeJsonClone(vote.aiDecision)
+      : null;
+    if (aiDecision) aiDecision.historyId = id;
     const item = {
-      id: `${personId}-${Date.now()}`,
+      id,
       userId: personId,
       name: snapshot.name,
       age: snapshot.age,
@@ -1310,10 +1408,980 @@
       firstPhoto: snapshot.firstPhoto,
       photos: snapshot.photos,
       profile: snapshot,
+      aiDecision,
+      decisionSource:
+        vote.decisionSource === "auto-swipe" || aiDecision
+          ? "auto-swipe"
+          : "manual",
+      trainingLabel: null,
       at: Date.now(),
     };
+    if (vote.aiDecision) vote.aiDecision.historyId = id;
     history.unshift(item);
     _saveHistory();
+    window.setTimeout(_requestVisualTraining, ACTION_FLASH_MS + 50);
+    return item;
+  }
+
+  // ── Local AI preference model and guarded auto-swipe ──────────────────────
+  function _sanitizeAutoSwipeSettings(value = {}) {
+    return {
+      confidence: Math.round(
+        Math.max(
+          55,
+          Math.min(
+            95,
+            Number(value.confidence) ||
+              DEFAULT_AUTO_SWIPE_SETTINGS.confidence,
+          ),
+        ),
+      ),
+      delaySeconds: Math.max(
+        2,
+        Math.min(
+          10,
+          Number(value.delaySeconds) ||
+            DEFAULT_AUTO_SWIPE_SETTINGS.delaySeconds,
+        ),
+      ),
+      maxActions: Math.round(
+        Math.max(
+          1,
+          Math.min(
+            50,
+            Number(value.maxActions) ||
+              DEFAULT_AUTO_SWIPE_SETTINGS.maxActions,
+          ),
+        ),
+      ),
+    };
+  }
+
+  function _invalidateAIModel() {
+    aiModelCache = null;
+  }
+
+  function _validVisualFeatures(value) {
+    return Boolean(
+      value &&
+        window.BeeSpyAI?.visualVector?.({ visualFeatures: value }),
+    );
+  }
+
+  function _profileWithVisual(profile = {}) {
+    const userId = _personId(profile.userId);
+    const visualFeatures = _validVisualFeatures(profile.visualFeatures)
+      ? profile.visualFeatures
+      : visualFeatureCache.get(userId);
+    return visualFeatures ? { ...profile, visualFeatures } : profile;
+  }
+
+  function _visualPhotos(profile = {}) {
+    return Array.from(
+      new Set(
+        [
+          ...(Array.isArray(profile.photos) ? profile.photos : []),
+          profile.firstPhoto,
+        ]
+          .map((value) => String(value || "").trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 2);
+  }
+
+  function _visualTrainingJobs() {
+    const jobs = [];
+    orderedProfiles()
+      .slice(0, 12)
+      .forEach((profile) => {
+        const userId = _personId(profile.userId);
+        const jobKey = `queue:${userId}`;
+        const photos = _visualPhotos(profile);
+        if (
+          !userId ||
+          !photos.length ||
+          _validVisualFeatures(profile.visualFeatures) ||
+          _validVisualFeatures(visualFeatureCache.get(userId)) ||
+          requestedVisualJobs.has(jobKey)
+        )
+          return;
+        jobs.push({ jobKey, userId, photos });
+      });
+
+    history.slice(0, 500).forEach((item) => {
+      if (![2, 3, 7].includes(Number(item.vote))) return;
+      const profile = item.profile && typeof item.profile === "object" ? item.profile : item;
+      const historyId = String(item.id || "");
+      const jobKey = `history:${historyId}`;
+      const photos = _visualPhotos(profile);
+      if (
+        !historyId ||
+        !photos.length ||
+        _validVisualFeatures(profile.visualFeatures) ||
+        requestedVisualJobs.has(jobKey)
+      )
+        return;
+      jobs.push({
+        jobKey,
+        historyId,
+        userId: _personId(item.userId || profile.userId),
+        photos,
+      });
+    });
+    return jobs.slice(0, 500);
+  }
+
+  function _requestVisualTraining() {
+    if (visualTrainingState.active) return false;
+    const jobs = _visualTrainingJobs();
+    if (!jobs.length) return false;
+    jobs.forEach((job) => requestedVisualJobs.add(job.jobKey));
+    const requestId = `visual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    visualTrainingState.active = true;
+    visualTrainingState.requestId = requestId;
+    visualTrainingState.done = 0;
+    visualTrainingState.total = jobs.length;
+    visualTrainingState.failed = 0;
+    visualTrainingState.errors = [];
+    window.postMessage({
+      type: MSG_VISUAL_TRAIN,
+      requestId,
+      jobs,
+    }, "*");
+    return true;
+  }
+
+  function _mergeVisualResults(results, persist = true, retrain = true) {
+    let historyChanged = false;
+    (Array.isArray(results) ? results : []).forEach((result) => {
+      const descriptor = result?.visualFeatures;
+      if (!_validVisualFeatures(descriptor)) return;
+      const userId = _personId(result.userId);
+      if (userId) {
+        visualFeatureCache.set(userId, descriptor);
+        const queued = _storedProfile(userId);
+        if (queued) queued.visualFeatures = descriptor;
+      }
+      if (result.historyId) {
+        const item = history.find((entry) => entry.id === result.historyId);
+        if (item) {
+          const profile = item.profile && typeof item.profile === "object" ? item.profile : item;
+          profile.visualFeatures = descriptor;
+          item.visualFeatures = descriptor;
+          historyChanged = true;
+        }
+      }
+    });
+    if (historyChanged && persist) _saveHistory();
+    else if (historyChanged && diagnostics.historyStorage !== "extension")
+      _saveObject(localStorage, STORAGE_HISTORY, history);
+    if (retrain && !(historyChanged && persist)) _invalidateAIModel();
+    return historyChanged;
+  }
+
+  function _getAIModel() {
+    if (aiModelCache) return aiModelCache;
+    if (!window.BeeSpyAI?.train) {
+      return {
+        ready: false,
+        counts: { total: 0, like: 0, pass: 0 },
+        minimums: { total: 20, perClass: 5 },
+        visual: {
+          ready: false,
+          usable: false,
+          minimumAccuracy: 0.65,
+          counts: { total: 0, like: 0, pass: 0 },
+          balancedAccuracy: null,
+          validationStdDev: null,
+          validationMin: null,
+          validationMax: null,
+          validationRepeats: 5,
+          quality: 0,
+          sourceDimensions: 240,
+          dimensions: 20,
+          l2: 0.035,
+          decisionThreshold: 0.5,
+        },
+        predict: () => ({
+          ready: false,
+          decision: "review",
+          probability: 0.5,
+          confidence: 0.5,
+          reasons: [],
+          visualProbability: null,
+        }),
+      };
+    }
+    aiModelCache = window.BeeSpyAI.train(history);
+    return aiModelCache;
+  }
+
+  function _aiPrediction(profile) {
+    const model = _getAIModel();
+    const prediction = model.predict(
+      _profileWithVisual(profile || {}),
+      autoSwipeSettings.confidence / 100,
+    );
+    return {
+      ...prediction,
+      visualLowSignal: model.ready && model.visual?.ready && !model.visual?.usable,
+      predictionMode: model.visual?.usable ? "face-assisted" : "profile-only",
+    };
+  }
+
+  function _aiDecisionLabel(prediction) {
+    const percent = Math.round(Number(prediction?.confidence || 0.5) * 100);
+    if (prediction?.visualPending) return "Review · analyzing faces";
+    const modeSuffix = prediction?.predictionMode === "profile-only"
+      ? " · profile-only"
+      : "";
+    if (prediction?.decision === "like") return `Like · ${percent}%${modeSuffix}`;
+    if (prediction?.decision === "pass") return `Pass · ${percent}%${modeSuffix}`;
+    const leaning =
+      Number(prediction?.probability || 0.5) >= 0.5 ? "like" : "pass";
+    return `Review · ${percent}% ${leaning}${modeSuffix}`;
+  }
+
+  function _aiBadgeLabel(prediction) {
+    const percent = Math.round(Number(prediction?.confidence || 0.5) * 100);
+    if (prediction?.visualPending) return "AI Review";
+    if (prediction?.decision === "like") return `AI Like · ${percent}%`;
+    if (prediction?.decision === "pass") return `AI Pass · ${percent}%`;
+    return `AI Review · ${percent}%`;
+  }
+
+  function _aiFeatureLabel(feature) {
+    const [prefix, ...parts] = String(feature || "").split(":");
+    const value = parts.join(":").replace(/\s+/g, " ").trim();
+    const labels = {
+      age: "age",
+      distance: "distance",
+      photos: "photos",
+      verified: "verification",
+      voted: "prior vote",
+      lookingFor: "intent",
+      drinking: "drinking",
+      smoking: "smoking",
+      kids: "kids",
+      exercise: "exercise",
+      education: "education",
+      occupation: "occupation",
+      location: "location",
+      text: "profile text",
+      visual: "face",
+    };
+    return value ? `${labels[prefix] || prefix}: ${value}` : labels[prefix] || "";
+  }
+
+  function _aiReasonText(reason, decision) {
+    const [prefix, ...parts] = String(reason?.feature || "").split(":");
+    const value = parts.join(":").replace(/\s+/g, " ").trim();
+    const learnedSide = decision === "pass" ? "profiles you passed" : "profiles you liked";
+    if (prefix === "visual")
+      return `Face pattern resembles ${learnedSide}${value ? ` (${value})` : ""}`;
+    if (prefix === "text")
+      return `Profile wording${value ? ` “${value}”` : ""} appeared more often in ${learnedSide}`;
+    const subjects = {
+      age: "Age range",
+      distance: "Distance range",
+      photos: "Photo count",
+      verified: "Verification",
+      voted: "Prior-vote status",
+      lookingFor: "Relationship intent",
+      drinking: "Drinking preference",
+      smoking: "Smoking preference",
+      kids: "Children preference",
+      exercise: "Exercise preference",
+      education: "Education",
+      occupation: "Occupation",
+      location: "Location",
+    };
+    const subject = subjects[prefix] || _aiFeatureLabel(reason?.feature) || "Profile signal";
+    return `${subject}${value ? ` (${value})` : ""} matched ${learnedSide}`;
+  }
+
+  function _aiReasonTexts(prediction, decision = prediction?.decision) {
+    return (Array.isArray(prediction?.reasons) ? prediction.reasons : [])
+      .map((reason) => _aiReasonText(reason, decision))
+      .filter(Boolean)
+      .slice(0, 3);
+  }
+
+  function _appendAutoSwipeLog(pending, voteValue) {
+    const actualDecision = _voteValue(voteValue) === 3 ? "pass" : "like";
+    const prediction = pending?.prediction || {};
+    const reasons = _aiReasonTexts(prediction, pending?.decision);
+    if (!reasons.length) {
+      reasons.push(
+        `The combined learned score crossed the ${pending?.decision === "pass" ? "Pass" : "Like"} confidence threshold`,
+      );
+    }
+    const entry = {
+      id: `${Date.now()}-${String(pending?.personId || "unknown")}`,
+      at: Date.now(),
+      personId: _personId(pending?.personId),
+      name: String(pending?.profileName || "Profile"),
+      age: Number.isFinite(Number(pending?.profileAge))
+        ? Number(pending.profileAge)
+        : null,
+      decision: actualDecision,
+      expectedDecision: pending?.decision === "pass" ? "pass" : "like",
+      confidence: Math.max(0.5, Math.min(1, Number(prediction.confidence) || 0.5)),
+      threshold: Math.max(55, Math.min(95, Number(pending?.threshold) || 80)),
+      reasons,
+    };
+    autoSwipeState.logs.unshift(entry);
+    autoSwipeState.logs.length = Math.min(
+      autoSwipeState.logs.length,
+      AUTO_SWIPE_LOG_LIMIT,
+    );
+    return entry;
+  }
+
+  function _autoSwipeLogsFromHistory(items) {
+    return (Array.isArray(items) ? items : [])
+      .map((item) => ({
+        entry: item?.aiDecision,
+        historyId: String(item?.id || ""),
+      }))
+      .filter(({ entry }) => entry && typeof entry === "object")
+      .map(({ entry, historyId }) => ({
+        id: String(entry.id || `${entry.at || 0}-${entry.personId || "unknown"}`),
+        historyId: String(entry.historyId || historyId),
+        at: Number(entry.at || 0),
+        personId: _personId(entry.personId),
+        name: String(entry.name || "Profile"),
+        age: Number.isFinite(Number(entry.age)) ? Number(entry.age) : null,
+        decision: entry.decision === "pass" ? "pass" : "like",
+        expectedDecision:
+          entry.expectedDecision === "pass" ? "pass" : "like",
+        confidence: Math.max(
+          0.5,
+          Math.min(1, Number(entry.confidence) || 0.5),
+        ),
+        threshold: Math.max(
+          55,
+          Math.min(95, Number(entry.threshold) || 80),
+        ),
+        reasons: (Array.isArray(entry.reasons) ? entry.reasons : [])
+          .map((reason) => String(reason || "").trim())
+          .filter(Boolean)
+          .slice(0, 3),
+        feedback:
+          entry.feedback === "like" || entry.feedback === "pass"
+            ? entry.feedback
+            : null,
+      }))
+      .sort((a, b) => b.at - a.at)
+      .slice(0, AUTO_SWIPE_LOG_LIMIT);
+  }
+
+  function _correctAutoSwipe(historyId, trainingLabel, panel) {
+    const normalizedLabel = trainingLabel === "like" ? "like" : "pass";
+    const item = history.find((entry) => entry?.id === historyId);
+    if (!item || !item.aiDecision) return false;
+    item.trainingLabel = normalizedLabel;
+    item.decisionSource = "corrected";
+    item.aiDecision.feedback = normalizedLabel;
+    const logEntry = autoSwipeState.logs.find(
+      (entry) => entry.historyId === historyId,
+    );
+    if (logEntry) logEntry.feedback = normalizedLabel;
+    _saveHistory();
+    autoSwipeState.status = `Correction saved · training this profile as ${normalizedLabel === "like" ? "Like" : "Pass"}`;
+    _renderAutoSwipePanel(panel);
+    return true;
+  }
+
+  function _aiCardInsight(profile, isCurrent) {
+    const model = _getAIModel();
+    if (!isCurrent || !model.ready) return "";
+    const prediction = _aiPrediction(profile);
+    const displayDecision = prediction.decision;
+    const decisionClass =
+      displayDecision === "like"
+        ? "bi-ai-badge--like"
+        : displayDecision === "pass"
+          ? "bi-ai-badge--pass"
+          : "bi-ai-badge--review";
+    const reasons = prediction.reasons
+      .map((reason) => _aiFeatureLabel(reason.feature))
+      .filter(Boolean)
+      .join(" · ");
+    const title = reasons
+      ? `Local AI: ${_aiDecisionLabel(prediction)} · ${reasons}`
+      : `Local AI: ${_aiDecisionLabel(prediction)}`;
+    const confidence = Math.round(Number(prediction.confidence || 0.5) * 100);
+    const accuracy = Math.round(Number(model.visual?.balancedAccuracy || 0) * 100);
+    const minimumAccuracy = Math.round(Number(model.visual?.minimumAccuracy || 0.65) * 100);
+    const topReason = _aiFeatureLabel(prediction.reasons?.[0]?.feature);
+    const summary = prediction.visualLowSignal
+      ? prediction.decision === "like" || prediction.decision === "pass"
+        ? `${confidence}% profile-only · ${accuracy}% face signal ignored`
+        : `${confidence}% profile-only · uncertain`
+      : prediction.visualPending
+          ? "Analyzing the current face"
+          : prediction.decision === "like" || prediction.decision === "pass"
+            ? `${confidence}% confidence${topReason ? ` · ${topReason}` : ""}`
+            : `${confidence}% confidence · below your threshold`;
+    return `<div class="bi-ai-card-insight ${decisionClass}" title="${esc(title)}" aria-label="${esc(title)}">
+      <strong>${esc(_aiBadgeLabel(prediction))}</strong>
+      <span>${esc(summary)}</span>
+    </div>`;
+  }
+
+  function _clearAutoSwipeTimers() {
+    if (autoSwipeState.timer) clearTimeout(autoSwipeState.timer);
+    if (autoSwipeState.ackTimer) clearTimeout(autoSwipeState.ackTimer);
+    autoSwipeState.timer = null;
+    autoSwipeState.ackTimer = null;
+  }
+
+  function _stopAutoSwipe(message = "Off", render = true) {
+    _clearAutoSwipeTimers();
+    autoSwipeState.enabled = false;
+    autoSwipeState.confirmUntil = 0;
+    autoSwipeState.pending = null;
+    autoSwipeState.status = message;
+    if (render) {
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) {
+        _renderAutoSwipePanel(panel);
+        _updateFooter(
+          panel,
+          visibleProfiles().length,
+          orderedProfiles().length,
+        );
+      }
+    }
+  }
+
+  function _findBumbleActions(decision) {
+    const selectors =
+      decision === "like"
+        ? [
+            'button[data-qa-role="encounters-action-like"]',
+            '[data-qa-role="encounters-action-like"] button',
+            '[data-qa-role="encounters-action-like"]',
+            'button[aria-label="Like" i]',
+            'button[aria-label*="Swipe right" i]',
+          ]
+        : [
+            'button[data-qa-role="encounters-action-dislike"]',
+            '[data-qa-role="encounters-action-dislike"] button',
+            '[data-qa-role="encounters-action-dislike"]',
+            'button[data-qa-role="encounters-action-no"]',
+            '[data-qa-role="encounters-action-no"] button',
+            'button[aria-label="Pass" i]',
+            'button[aria-label="Dislike" i]',
+            'button[aria-label*="Swipe left" i]',
+          ];
+
+    const actions = [];
+    const seen = new Set();
+    selectors.forEach((selector) => {
+      Array.from(document.querySelectorAll(selector)).forEach((element) => {
+        if (
+          seen.has(element) ||
+          element.closest(`#${PANEL_ID}`) ||
+          element.disabled ||
+          element.getAttribute("aria-disabled") === "true" ||
+          element.getClientRects().length === 0 ||
+          getComputedStyle(element).pointerEvents === "none"
+        )
+          return;
+        seen.add(element);
+        actions.push(element);
+      });
+    });
+    return actions.sort((left, right) => {
+      const leftButton = left.matches("button, [role='button']") ? 1 : 0;
+      const rightButton = right.matches("button, [role='button']") ? 1 : 0;
+      return rightButton - leftButton;
+    });
+  }
+
+  function _dispatchPointerActivation(action) {
+    const rect = action.getBoundingClientRect();
+    const clientX = rect.left + rect.width / 2;
+    const clientY = rect.top + rect.height / 2;
+    const common = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX,
+      clientY,
+      screenX: window.screenX + clientX,
+      screenY: window.screenY + clientY,
+      button: 0,
+    };
+    action.focus({ preventScroll: true });
+    const pointer = (type, buttons) => {
+      const EventType = window.PointerEvent || window.MouseEvent;
+      action.dispatchEvent(
+        new EventType(type, {
+          ...common,
+          buttons,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+        }),
+      );
+    };
+    const mouse = (type, buttons) =>
+      action.dispatchEvent(new MouseEvent(type, { ...common, buttons }));
+    pointer("pointerover", 0);
+    mouse("mouseover", 0);
+    pointer("pointermove", 0);
+    mouse("mousemove", 0);
+    pointer("pointerdown", 1);
+    mouse("mousedown", 1);
+    pointer("pointerup", 0);
+    mouse("mouseup", 0);
+    mouse("click", 0);
+  }
+
+  function _requestTrustedActivation(action) {
+    const rect = action.getBoundingClientRect();
+    const requestId = `trusted-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    autoSwipeState.pending.trustedRequestId = requestId;
+    window.postMessage(
+      {
+        type: MSG_TRUSTED_CLICK_REQUEST,
+        requestId,
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      },
+      "*",
+    );
+  }
+
+  function _autoSwipeActivationSteps(decision) {
+    return _findBumbleActions(decision).flatMap((action) => [
+      { action, mode: "trusted" },
+      { action, mode: "pointer" },
+      { action, mode: "native" },
+    ]);
+  }
+
+  function _performAutoSwipe(personId, decision) {
+    autoSwipeState.timer = null;
+    if (!autoSwipeState.enabled) return;
+    if (document.visibilityState !== "visible") {
+      _stopAutoSwipe("Stopped: Bumble tab was hidden");
+      return;
+    }
+
+    const current = orderedProfiles()[0];
+    if (!current || !_samePersonId(current.userId, personId)) {
+      autoSwipeState.pending = null;
+      autoSwipeState.status = "Queue changed · recalculating";
+      _scheduleAutoSwipe();
+      return;
+    }
+
+    const steps = _autoSwipeActivationSteps(decision);
+    if (!steps.length) {
+      _stopAutoSwipe(
+        `Stopped: Bumble ${decision === "like" ? "Like" : "Pass"} control was not found`,
+      );
+      return;
+    }
+
+    const attempt = Math.max(0, Number(autoSwipeState.pending?.attempt || 0));
+    const startedAt = Number(autoSwipeState.pending?.startedAt || Date.now());
+    if (attempt >= steps.length || Date.now() - startedAt >= AUTO_SWIPE_ACK_TIMEOUT_MS) {
+      _stopAutoSwipe("Stopped: Bumble ignored every safe control activation");
+      return;
+    }
+    const step = steps[attempt];
+    autoSwipeState.pending.phase = "clicked";
+    autoSwipeState.pending.attempt = attempt + 1;
+    autoSwipeState.pending.startedAt = startedAt;
+    autoSwipeState.lastActionAt = Date.now();
+    autoSwipeState.status = `Sending ${decision} · attempt ${attempt + 1}/${steps.length}`;
+    _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+    autoSwipeState.ackTimer = window.setTimeout(() => {
+      autoSwipeState.ackTimer = null;
+      _performAutoSwipe(personId, decision);
+    }, AUTO_SWIPE_RETRY_MS);
+
+    try {
+      if (step.mode === "trusted") _requestTrustedActivation(step.action);
+      else if (step.mode === "pointer") _dispatchPointerActivation(step.action);
+      else HTMLElement.prototype.click.call(step.action);
+    } catch (error) {
+      if (autoSwipeState.ackTimer) clearTimeout(autoSwipeState.ackTimer);
+      autoSwipeState.ackTimer = null;
+      _performAutoSwipe(personId, decision);
+    }
+  }
+
+  function _visualSupportsAutoSwipe(prediction, decision) {
+    if (
+      prediction?.visualProbability === null ||
+      prediction?.visualProbability === undefined
+    )
+      return false;
+    const visualProbability = Number(prediction.visualProbability);
+    if (!Number.isFinite(visualProbability)) return false;
+    const threshold = autoSwipeSettings.confidence / 100;
+    return decision === "pass"
+      ? visualProbability <= 1 - threshold
+      : visualProbability >= threshold;
+  }
+
+  window.addEventListener("message", event => {
+    if (event.source !== window || event.data?.type !== MSG_TRUSTED_CLICK_RESULT)
+      return;
+    const pending = autoSwipeState.pending;
+    if (!pending || event.data.requestId !== pending.trustedRequestId) return;
+    if (event.data.ok) {
+      autoSwipeState.status = `Trusted ${pending.decision} sent · waiting for Bumble`;
+      _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+      return;
+    }
+    autoSwipeState.status = `Trusted input unavailable · ${event.data.message || "retrying"}`;
+    _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+  });
+
+  function _scheduleAutoSwipe() {
+    if (
+      !autoSwipeState.enabled ||
+      autoSwipeState.timer ||
+      autoSwipeState.ackTimer ||
+      autoSwipeState.pending
+    )
+      return;
+    if (document.visibilityState !== "visible") {
+      _stopAutoSwipe("Stopped: Bumble tab was hidden");
+      return;
+    }
+    if (autoSwipeState.actions >= autoSwipeSettings.maxActions) {
+      _stopAutoSwipe(
+        `Session limit reached · ${autoSwipeState.actions} swipes`,
+      );
+      return;
+    }
+
+    const model = _getAIModel();
+    if (!model.ready) {
+      _stopAutoSwipe("Paused: more Like and Pass history is needed");
+      return;
+    }
+
+    const hasPendingPictureLearning = _visualTrainingJobs().some((job) =>
+      Boolean(job.historyId),
+    );
+    if (!model.visual?.usable) {
+      // An unreliable face classifier contributes nothing to the prediction.
+      // Keep improving it in the background while the already-trained profile
+      // model handles only high-confidence decisions.
+      if (!visualTrainingState.active && hasPendingPictureLearning)
+        _requestVisualTraining();
+    }
+
+    const profile = orderedProfiles()[0];
+    if (!profile) {
+      autoSwipeState.status = "Running · waiting for Bumble queue";
+      _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+      return;
+    }
+    if (_isActionVote(profile.myVote)) return;
+
+    if (model.visual?.usable && !_validVisualFeatures(_profileWithVisual(profile).visualFeatures)) {
+      const requested = _requestVisualTraining();
+      if (requested || visualTrainingState.active) {
+        autoSwipeState.status = "Detecting faces in the current profile";
+        _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+      } else {
+        _stopAutoSwipe("Paused: no clear current-profile face could be analyzed");
+      }
+      return;
+    }
+
+    const prediction = _aiPrediction(profile);
+    if (prediction.decision === "review") {
+      _stopAutoSwipe(
+        `Paused: ${profile.name || "current profile"} needs review (${_aiDecisionLabel(prediction)})`,
+      );
+      return;
+    }
+    if (
+      model.visual?.usable &&
+      !_visualSupportsAutoSwipe(prediction, prediction.decision)
+    ) {
+      const visualPercent = Math.round(
+        Number(prediction.visualProbability ?? 0.5) * 100,
+      );
+      _stopAutoSwipe(
+        `Paused: the face model supports ${prediction.decision === "pass" ? "Pass" : "Like"} at ${visualPercent}%, below the ${autoSwipeSettings.confidence}% threshold`,
+      );
+      return;
+    }
+    if (prediction.decision === "like" && quotaRemaining === 0) {
+      _stopAutoSwipe("Paused: no Bumble likes remain");
+      return;
+    }
+
+    const elapsed = Date.now() - autoSwipeState.lastActionAt;
+    const delay = Math.max(
+      autoSwipeSettings.delaySeconds * 1000,
+      AUTO_SWIPE_MIN_GAP_MS - elapsed,
+    );
+    autoSwipeState.pending = {
+      personId: profile.userId,
+      profileName: profile.name || "Profile",
+      profileAge: profile.age,
+      decision: prediction.decision,
+      prediction,
+      threshold: autoSwipeSettings.confidence,
+      phase: "scheduled",
+      attempt: 0,
+      startedAt: 0,
+    };
+    autoSwipeState.status = `${_aiDecisionLabel(prediction)} in ${Math.ceil(delay / 1000)}s`;
+    autoSwipeState.timer = window.setTimeout(
+      () => _performAutoSwipe(profile.userId, prediction.decision),
+      delay,
+    );
+    _renderAutoSwipePanel(document.getElementById(PANEL_ID));
+  }
+
+  function _startAutoSwipe(panel = getOrCreatePanel()) {
+    const model = _getAIModel();
+    if (!model.ready || !orderedProfiles()[0]) {
+      _renderAutoSwipePanel(panel);
+      return;
+    }
+    if (Date.now() > autoSwipeState.confirmUntil) {
+      autoSwipeState.confirmUntil = Date.now() + 10000;
+      autoSwipeState.status = `Click Confirm within 10 seconds · up to ${autoSwipeSettings.maxActions} swipes`;
+      _renderAutoSwipePanel(panel);
+      return;
+    }
+
+    _requestVisualTraining();
+    _clearAutoSwipeTimers();
+    autoSwipeState.confirmUntil = 0;
+    autoSwipeState.enabled = true;
+    autoSwipeState.actions = 0;
+    autoSwipeState.pending = null;
+    autoSwipeState.lastActionAt = 0;
+    autoSwipeState.status = "Starting…";
+    _renderAutoSwipePanel(panel);
+    _scheduleAutoSwipe();
+  }
+
+  function _readAutoSwipeSettings(panel) {
+    autoSwipeSettings = _sanitizeAutoSwipeSettings({
+      confidence: panel.querySelector("#bi-ai-confidence")?.value,
+      delaySeconds: panel.querySelector("#bi-ai-delay")?.value,
+      maxActions: panel.querySelector("#bi-ai-max-actions")?.value,
+    });
+    _saveObject(
+      localStorage,
+      STORAGE_AUTO_SWIPE_SETTINGS,
+      autoSwipeSettings,
+    );
+    if (autoSwipeState.enabled)
+      _stopAutoSwipe("Paused: settings changed", false);
+    _renderAutoSwipePanel(panel);
+  }
+
+  function _renderAutoSwipeLog(panel) {
+    const list = panel?.querySelector("#bi-ai-log-list");
+    const count = panel?.querySelector("#bi-ai-log-count");
+    const clearButton = panel?.querySelector("#bi-ai-log-clear");
+    if (!list || !count) return;
+    count.textContent = String(autoSwipeState.logs.length);
+    if (clearButton) clearButton.disabled = autoSwipeState.logs.length === 0;
+    if (!autoSwipeState.logs.length) {
+      list.innerHTML = '<div class="bi-ai-log-empty">Confirmed auto-swipes will appear here with the reason for each direction.</div>';
+      return;
+    }
+    list.innerHTML = autoSwipeState.logs
+      .map((entry) => {
+        const isLike = entry.decision === "like";
+        const direction = isLike ? "Right · Like" : "Left · Pass";
+        const profile = entry.age
+          ? `${entry.name}, ${entry.age}`
+          : entry.name;
+        const confidence = Math.round(Number(entry.confidence || 0.5) * 100);
+        const mismatch = entry.decision !== entry.expectedDecision;
+        const correctionLabel = isLike ? "pass" : "like";
+        const reasons = entry.reasons
+          .map((reason) => `<li>${esc(reason)}</li>`)
+          .join("");
+        return `<article class="bi-ai-log-entry ${isLike ? "bi-ai-log-entry--like" : "bi-ai-log-entry--pass"}${mismatch ? " bi-ai-log-entry--mismatch" : ""}">
+          <div class="bi-ai-log-row">
+            <strong>${isLike ? "→" : "←"} ${direction}</strong>
+            <time datetime="${esc(new Date(entry.at).toISOString())}" title="${esc(new Date(entry.at).toLocaleString())}">${esc(_formatTime(entry.at))}</time>
+          </div>
+          <div class="bi-ai-log-profile">${esc(profile)} · ${confidence}% confidence · ${esc(entry.threshold)}% threshold</div>
+          ${mismatch ? `<div class="bi-ai-log-warning">Bumble confirmed the opposite direction from the AI request.</div>` : ""}
+          <ul>${reasons}</ul>
+          <div class="bi-ai-log-feedback">
+            ${entry.feedback
+              ? `<span>Teaching AI as ${entry.feedback === "like" ? "Like" : "Pass"}</span>`
+              : entry.historyId
+                ? `<button type="button" data-bi-ai-correction="${esc(entry.historyId)}" data-bi-training-label="${correctionLabel}">Teach AI: should ${correctionLabel === "like" ? "Like" : "Pass"}</button>`
+                : ""}
+          </div>
+        </article>`;
+      })
+      .join("");
+  }
+
+  function _renderAutoSwipePanel(panel) {
+    if (!panel) return;
+    const model = _getAIModel();
+    const current = orderedProfiles()[0];
+    const summaryState = panel.querySelector("#bi-ai-summary-state");
+    const modelStatus = panel.querySelector("#bi-ai-model-status");
+    const predictionStatus = panel.querySelector("#bi-ai-prediction");
+    const runButton = panel.querySelector("#bi-ai-run");
+    const tools = panel.querySelector("#bi-ai-tools");
+    const historyMetric = panel.querySelector("#bi-ai-history-metric");
+    const pictureMetric = panel.querySelector("#bi-ai-picture-metric");
+    const accuracyMetric = panel.querySelector("#bi-ai-accuracy-metric");
+    const accuracyNote = panel.querySelector("#bi-ai-accuracy-note");
+    const aiTab = panel.querySelector("#bi-tab-ai");
+    if (!summaryState || !modelStatus || !predictionStatus || !runButton) return;
+
+    const facePipelineFailed =
+      !visualTrainingState.active &&
+      visualTrainingState.failed > 0 &&
+      !model.visual?.counts?.total &&
+      visualTrainingState.errors.length > 0;
+    summaryState.textContent = autoSwipeState.enabled
+      ? `${autoSwipeState.actions}/${autoSwipeSettings.maxActions}`
+      : !model.ready
+        ? `${model.counts.total}/${model.minimums.total}`
+        : visualTrainingState.active
+          ? "Learning"
+          : model.visual?.usable
+            ? "Ready"
+            : facePipelineFailed
+              ? "Profile-only"
+              : model.visual?.ready
+              ? "Profile-only"
+              : "Profile-only";
+    tools?.classList.toggle("bi-ai-tools--running", autoSwipeState.enabled);
+    aiTab?.classList.toggle("bi-tab--running", autoSwipeState.enabled);
+    historyMetric && (historyMetric.textContent = String(model.counts.total));
+    pictureMetric &&
+      (pictureMetric.textContent = String(model.visual?.counts?.total || 0));
+    const visualAccuracy = Number(model.visual?.balancedAccuracy);
+    const visualValidationMin = Number(model.visual?.validationMin);
+    const visualValidationMax = Number(model.visual?.validationMax);
+    const visualValidationRepeats = Math.max(
+      1,
+      Number(model.visual?.validationRepeats) || 1,
+    );
+    const hasVisualAccuracy =
+      model.visual?.ready && Number.isFinite(visualAccuracy);
+    const hasVisualRange =
+      hasVisualAccuracy &&
+      Number.isFinite(visualValidationMin) &&
+      Number.isFinite(visualValidationMax);
+    const minimumVisualAccuracyPercent = Math.round(
+      Number(model.visual?.minimumAccuracy || 0.65) * 100,
+    );
+    if (accuracyMetric) {
+      accuracyMetric.textContent = hasVisualAccuracy
+        ? `${Math.round(visualAccuracy * 100)}%`
+        : "—";
+      accuracyMetric.classList.toggle(
+        "bi-ai-metric--weak",
+        hasVisualAccuracy && !model.visual?.usable,
+      );
+      accuracyMetric.title = hasVisualRange
+        ? `${Math.round(visualAccuracy * 100)}% mean; ${Math.round(visualValidationMin * 100)}–${Math.round(visualValidationMax * 100)}% across ${visualValidationRepeats} fixed validation runs`
+        : "";
+    }
+    if (accuracyNote) {
+      if (facePipelineFailed) {
+        accuracyNote.textContent = `Face analysis failed: ${visualTrainingState.errors[0]}`;
+      } else if (visualTrainingState.active) {
+        accuracyNote.textContent = `Rebuilding face model v3: ${visualTrainingState.done}/${visualTrainingState.total} profiles analyzed locally. Validation resumes when the rebuild finishes.`;
+      } else if (hasVisualAccuracy) {
+        const percent = Math.round(visualAccuracy * 100);
+        const qualityGate = model.visual?.usable
+          ? "It clears the safety gate and can support auto-swipe decisions."
+          : `It is below the ${minimumVisualAccuracyPercent}% face gate, so BeeSpy ignores face scores and can auto-swipe from high-confidence profile signals instead.`;
+        const rangeNote = hasVisualRange
+          ? ` The ${visualValidationRepeats} fixed runs ranged from ${Math.round(visualValidationMin * 100)}% to ${Math.round(visualValidationMax * 100)}%.`
+          : "";
+        const chanceNote = percent <= 56
+          ? " This is near chance: the learned face patterns are not consistently separating your Likes from Passes, so more swipes alone may not raise it."
+          : "";
+        accuracyNote.textContent = `${percent}% mean balanced accuracy across ${visualValidationRepeats} fixed 3-fold held-out runs.${rangeNote} ${qualityGate}${chanceNote}`;
+      } else {
+        accuracyNote.textContent = `Face validation needs ${model.minimums.total}+ profiles with a clear detected face, including ${model.minimums.perClass}+ likes and passes.`;
+      }
+    }
+    const visualStatus = facePipelineFailed
+      ? ` · face analysis failed ${visualTrainingState.failed}/${visualTrainingState.total} · ${visualTrainingState.errors[0]}`
+      : model.visual?.ready
+      ? ` · faces ${model.visual.counts.total} · ${Math.round((model.visual.balancedAccuracy || 0) * 100)}% validation${model.visual.usable ? "" : " · low signal"}`
+      : visualTrainingState.active
+        ? ` · detecting faces ${visualTrainingState.done}/${visualTrainingState.total}`
+        : model.visual?.counts?.total
+          ? ` · faces ${model.visual.counts.total}/${model.minimums.total}`
+          : " · faces not learned yet";
+    modelStatus.textContent = model.ready
+      ? `${model.visual?.usable ? "Ready · face-assisted" : "Ready · profile-only"} · ${model.counts.like} likes and ${model.counts.pass} passes${visualStatus}`
+      : `Needs ${model.minimums.total}+ unique swipes, including ${model.minimums.perClass}+ likes and passes · now ${model.counts.like}/${model.counts.pass}`;
+
+    if (autoSwipeState.enabled || autoSwipeState.status !== "Off") {
+      predictionStatus.textContent = autoSwipeState.status;
+    } else if (model.ready && current) {
+      const prediction = _aiPrediction(current);
+      const reasons = prediction.reasons
+        .map((reason) => _aiFeatureLabel(reason.feature))
+        .filter(Boolean)
+        .slice(0, 2);
+      predictionStatus.textContent = `Current: ${_aiDecisionLabel(prediction)}${reasons.length ? ` · ${reasons.join(" · ")}` : ""}`;
+    } else {
+      predictionStatus.textContent = current
+        ? "Keep swiping manually to train the local model"
+        : "Waiting for a Bumble profile";
+    }
+
+    runButton.textContent = autoSwipeState.enabled
+      ? "Stop auto-swipe"
+      : Date.now() <= autoSwipeState.confirmUntil
+        ? "Confirm auto-swipe"
+        : "Start auto-swipe";
+    runButton.classList.toggle("bi-ai-stop", autoSwipeState.enabled);
+    const currentHasPictures = Boolean(
+      current && _validVisualFeatures(_profileWithVisual(current).visualFeatures),
+    );
+    runButton.disabled =
+      !autoSwipeState.enabled &&
+      (!model.ready ||
+        !current ||
+        (model.visual?.usable && !currentHasPictures));
+    runButton.title = !model.ready
+      ? "More manual Like and Pass history is needed"
+      : !model.visual?.usable
+        ? `Face validation is below ${minimumVisualAccuracyPercent}%; auto-swipe will ignore face scores and use high-confidence profile signals`
+        : !currentHasPictures
+          ? "Waiting for a clear current-profile face to be analyzed"
+          : "";
+
+    [
+      ["#bi-ai-confidence", autoSwipeSettings.confidence],
+      ["#bi-ai-delay", autoSwipeSettings.delaySeconds],
+      ["#bi-ai-max-actions", autoSwipeSettings.maxActions],
+    ].forEach(([selector, value]) => {
+      const input = panel.querySelector(selector);
+      if (input && document.activeElement !== input)
+        input.value = String(value);
+    });
+    _renderAutoSwipeLog(panel);
   }
 
   // ── HTML helpers ──────────────────────────────────────────────────────────
@@ -1387,7 +2455,9 @@
       ? `Fit score ${meta.score}% meets the minimum ${meta.minScore}%`
       : `Fit score ${meta.score}% is below the minimum ${meta.minScore}% or has a dealbreaker`;
     const score = `<span class="bi-rule-tag ${meta.isFit ? "bi-rule-tag--good" : "bi-rule-tag--warn"}" title="${esc(scoreTitle)}">Fit ${meta.score}%</span>`;
+    const redundantGood = new Set(["Age", "Verified", "They voted"]);
     const good = meta.good
+      .filter((tag) => !redundantGood.has(tag))
       .slice(0, 3)
       .map(
         (t) => `<span class="bi-rule-tag bi-rule-tag--good">${esc(t)}</span>`,
@@ -1433,6 +2503,7 @@
           <span class="bi-badge ${mvCls}">${mvTxt}</span>
           <span class="bi-badge ${hasVotedCls}">${hasVotedTxt}</span>
         </div>
+        ${_aiCardInsight(p, isCurrent)}
         ${_ruleTags(meta)}
       </div>
       <svg class="bi-chevron" viewBox="0 0 10 6" fill="none">
@@ -1612,13 +2683,10 @@
       <div class="bi-quota-bar" id="bi-quota-bar" hidden></div>
       <nav class="bi-tabs" role="tablist" aria-label="BeeSpy views">
         <button class="bi-tab" id="bi-tab-queue" type="button" role="tab" data-bi-tab="queue">Queue</button>
+        <button class="bi-tab" id="bi-tab-ai" type="button" role="tab" data-bi-tab="ai">AI</button>
         <button class="bi-tab" id="bi-tab-rules" type="button" role="tab" data-bi-tab="rules">Rules</button>
-        <button class="bi-tab" id="bi-tab-history" type="button" role="tab" data-bi-tab="history">
-          History <span id="bi-history-count">0</span>
-        </button>
-        <button class="bi-tab" id="bi-tab-fields" type="button" role="tab" data-bi-tab="fields">
-          Fields <span id="bi-fields-count">0</span>
-        </button>
+        <button class="bi-tab" id="bi-tab-history" type="button" role="tab" data-bi-tab="history">History</button>
+        <button class="bi-tab" id="bi-tab-fields" type="button" role="tab" data-bi-tab="fields">Fields</button>
       </nav>
       <section class="bi-tools" id="bi-tools">
         <div class="bi-search-row">
@@ -1628,6 +2696,79 @@
           <button class="bi-chip" id="bi-filter-voted" type="button" aria-pressed="false">Voted</button>
           <button class="bi-chip" id="bi-filter-verified" type="button" aria-pressed="false">Verified</button>
           <button class="bi-chip" id="bi-filter-fit" type="button" aria-pressed="false">Fit</button>
+        </div>
+      </section>
+      <section class="bi-ai-panel" id="bi-ai-panel" hidden>
+        <div class="bi-ai-tools" id="bi-ai-tools">
+          <header class="bi-ai-heading">
+            <div class="bi-ai-title">
+              <span class="bi-ai-spark" aria-hidden="true">✦</span>
+              <div>
+                <strong>Local preference AI</strong>
+                <span>History + face-only learning</span>
+              </div>
+            </div>
+            <span class="bi-ai-summary-state" id="bi-ai-summary-state">0/20</span>
+          </header>
+          <div class="bi-ai-body">
+            <div class="bi-ai-model-status" id="bi-ai-model-status">Scanning local history…</div>
+            <div class="bi-ai-metrics" role="list" aria-label="AI training measurements">
+              <div role="listitem">
+                <strong id="bi-ai-history-metric">0</strong>
+                <span>Labeled swipes</span>
+              </div>
+              <div role="listitem">
+                <strong id="bi-ai-picture-metric">0</strong>
+                <span>Face profiles</span>
+              </div>
+              <div role="listitem">
+                <strong id="bi-ai-accuracy-metric">—</strong>
+                <span>Face validation</span>
+              </div>
+            </div>
+            <div class="bi-ai-prediction" id="bi-ai-prediction" role="status" aria-live="polite"></div>
+            <div class="bi-ai-settings">
+              <label>
+                <span>Confidence %</span>
+                <input id="bi-ai-confidence" type="number" min="55" max="95" step="1" inputmode="numeric">
+              </label>
+              <label>
+                <span>Delay seconds</span>
+                <input id="bi-ai-delay" type="number" min="2" max="10" step="1" inputmode="numeric">
+              </label>
+              <label>
+                <span>Session limit</span>
+                <input id="bi-ai-max-actions" type="number" min="1" max="50" step="1" inputmode="numeric">
+              </label>
+            </div>
+            <div class="bi-ai-actions">
+              <button class="bi-export-btn" id="bi-ai-run" type="button">Start auto-swipe</button>
+              <span>Weak face signals are ignored · uncertainty pauses</span>
+            </div>
+            <details class="bi-ai-log-tools" id="bi-ai-log-tools">
+              <summary>
+                <span>Confirmed swipe log</span>
+                <span class="bi-ai-log-count" id="bi-ai-log-count">0</span>
+              </summary>
+              <div class="bi-ai-log-body">
+                <div class="bi-ai-log-head">
+                  <span>Right/left is recorded only after Bumble confirms the vote.</span>
+                  <button class="bi-ai-log-clear" id="bi-ai-log-clear" type="button" disabled>Clear</button>
+                </div>
+                <div class="bi-ai-log-list" id="bi-ai-log-list" role="log" aria-live="polite" aria-label="Confirmed AI swipe decisions"></div>
+              </div>
+            </details>
+            <details class="bi-ai-explainer">
+              <summary>How does it train so quickly, and how accurate is it?</summary>
+              <div>
+                <p><strong>Face-only and local.</strong> A bundled MediaPipe BlazeFace detector selects the largest clear face. BeeSpy analyzes only that crop; it skips photos with no reliable face and never falls back to the full picture. It detects a face but does not recognize identity or infer age, gender, religion, or clothing.</p>
+                <p><strong>Fast by design.</strong> Face model v3 briefly decodes each crop at 64×64 and reduces it to 240 non-reversible measurements of illumination-normalized facial structure, edge layout, local texture, and broad color. Training-fold-fitted PCA compresses those measurements to 20 components before a small local preference classifier fits them from at most 2,000 manually labeled or explicitly corrected swipes.</p>
+                <p><strong>Pickiness is supported.</strong> Likes and Passes receive equal total weight while fitting, and validation uses balanced accuracy, so an uneven history such as 69 Likes and 233 Passes is expected. Five fixed, class-aware 3-fold runs prevent one new swipe from reshuffling the entire test set. The model still needs at least ${window.BeeSpyAI?.MIN_CLASS_EXAMPLES || 5} clear-face examples from each side.</p>
+                <p><strong>Accuracy is measured, not guessed.</strong> <span id="bi-ai-accuracy-note">Face validation becomes available once both Like and Pass history are represented. A weak face result is ignored instead of blocking profile-only auto-swipe.</span></p>
+                <p>The confidence beside the current profile means certainty between your learned Like and Pass patterns. It is not the chance of getting a match, and BeeSpy does not claim a single overall match-rate accuracy.</p>
+              </div>
+            </details>
+          </div>
         </div>
       </section>
       <section class="bi-preferences-panel" id="bi-preferences-panel" hidden>
@@ -1841,6 +2982,7 @@
     const tabVisibility = {
       "#bi-tools": activeTab === "queue",
       "#bi-body": activeTab === "queue",
+      "#bi-ai-panel": activeTab === "ai",
       "#bi-preferences-panel": activeTab === "rules",
       "#bi-history-panel": activeTab === "history",
       "#bi-fields-panel": activeTab === "fields",
@@ -1859,6 +3001,7 @@
       const value = String(preferences[key] || "");
       if (el && el.value !== value) el.value = value;
     });
+    _renderAutoSwipePanel(panel);
   }
 
   function _readPreferences(panel) {
@@ -2232,9 +3375,6 @@
   }
 
   function _renderHistoryPanel(panel) {
-    const count = panel.querySelector("#bi-history-count");
-    if (count) count.textContent = String(history.length);
-
     const list = panel.querySelector("#bi-history-list");
     if (!list) return;
 
@@ -2369,9 +3509,6 @@
 
   function _renderFieldsPanel(panel, profiles = orderedProfiles()) {
     const fields = _discoveredFields(profiles);
-    const count = panel.querySelector("#bi-fields-count");
-    if (count) count.textContent = String(fields.length);
-
     const list = panel.querySelector("#bi-fields-list");
     if (!list) return;
     if (!fields.length) {
@@ -2401,18 +3538,12 @@
     const meta = panel.querySelector("#bi-footer-meta");
     if (!meta) return;
     const bits = [
-      total ? `Queue ${total}` : "No queue",
-      history.length ? `History ${history.length}` : "",
-      quotaRemaining !== null && quotaMax !== null
-        ? `Likes ${quotaRemaining}/${quotaMax}`
-        : "",
-      diagnostics.historyStorage === "extension"
-        ? "Archive on"
-        : diagnostics.historyStorage === "fallback"
-          ? "Archive fallback"
-          : "",
+      diagnostics.historyStorage === "fallback" ? "Archive fallback" : "",
       panelMode !== "floating" ? panelMode : "",
       privacyMode ? "privacy" : "",
+      autoSwipeState.enabled
+        ? `AI ${autoSwipeState.actions}/${autoSwipeSettings.maxActions}`
+        : "",
     ].filter(Boolean);
     meta.textContent = bits.join(" · ");
   }
@@ -2486,13 +3617,21 @@
   }
 
   function _toggleCollapsed(panel = getOrCreatePanel()) {
-    _setCollapsed(panel, !panel.classList.contains("bi--collapsed"));
+    const collapse = !panel.classList.contains("bi--collapsed");
+    if (collapse && autoSwipeState.enabled)
+      _stopAutoSwipe("Stopped: panel was collapsed", false);
+    _setCollapsed(panel, collapse);
+    _renderAutoSwipePanel(panel);
   }
 
   function _setActiveTab(panel = getOrCreatePanel(), tab = "queue") {
     if (!PANEL_TABS.includes(tab)) return;
+    if (tab !== "ai" && autoSwipeState.enabled)
+      _stopAutoSwipe("Stopped: left the AI tab", false);
     activeTab = tab;
     localStorage.setItem(STORAGE_TAB, activeTab);
+    if (activeTab === "ai" || autoSwipeState.enabled)
+      _requestVisualTraining();
     _syncControlState(panel);
     if (activeTab === "history") {
       _renderHistoryPanel(panel);
@@ -2564,8 +3703,11 @@
   function _cyclePanelMode(panel) {
     const idx = PANEL_MODES.indexOf(panelMode);
     panelMode = PANEL_MODES[(idx + 1) % PANEL_MODES.length];
+    if (panelMode === "compact" && autoSwipeState.enabled)
+      _stopAutoSwipe("Stopped: compact mode hides AI controls", false);
     localStorage.setItem(STORAGE_MODE, panelMode);
     _applyPanelMode(panel);
+    _renderAutoSwipePanel(panel);
   }
 
   function _closeLightbox() {
@@ -2703,7 +3845,43 @@
       .querySelector("#bi-filter-fit")
       .addEventListener("click", () => toggleFilter("fit"));
 
+    panel.querySelector("#bi-ai-run").addEventListener("click", () => {
+      if (autoSwipeState.enabled) _stopAutoSwipe("Stopped by user");
+      else _startAutoSwipe(panel);
+    });
+    panel.querySelector("#bi-ai-log-list").addEventListener("click", (event) => {
+      const correction = event.target.closest("[data-bi-ai-correction]");
+      if (!correction) return;
+      _correctAutoSwipe(
+        correction.dataset.biAiCorrection,
+        correction.dataset.biTrainingLabel,
+        panel,
+      );
+    });
+    panel.querySelector("#bi-ai-log-clear").addEventListener("click", () => {
+      autoSwipeState.logs = [];
+      history.forEach((item) => {
+        if (!item || typeof item !== "object" || !item.aiDecision) return;
+        if (!item.decisionSource)
+          item.decisionSource = item.trainingLabel ? "corrected" : "auto-swipe";
+        delete item.aiDecision;
+      });
+      _saveHistory();
+      _renderAutoSwipeLog(panel);
+    });
+    panel
+      .querySelectorAll(
+        "#bi-ai-confidence, #bi-ai-delay, #bi-ai-max-actions",
+      )
+      .forEach((input) =>
+        input.addEventListener("change", () =>
+          _readAutoSwipeSettings(panel),
+        ),
+      );
+
     panel.querySelector("#bi-clear-history").addEventListener("click", () => {
+      if (autoSwipeState.enabled)
+        _stopAutoSwipe("Stopped: history was cleared", false);
       history = [];
       selectedHistoryIds.clear();
       _saveHistory();
@@ -2925,11 +4103,12 @@
     body.innerHTML = buildPanelHTML(profiles, allProfiles.length);
 
     const toOpen = openUid
-      ? (body.querySelector(`.bi-card[data-uid="${_cssEscape(openUid)}"]`) ??
-        body.querySelector(".bi-card"))
-      : body.querySelector(".bi-card");
+      ? body.querySelector(`.bi-card[data-uid="${_cssEscape(openUid)}"]`)
+      : null;
     if (toOpen) _openCard(toOpen);
 
+    if (activeTab === "ai" || autoSwipeState.enabled)
+      _requestVisualTraining();
     _syncControlState(panel);
     _renderHistoryPanel(panel);
     _renderFieldsPanel(panel, allProfiles);
@@ -2938,6 +4117,7 @@
 
     _updateQuotaBar(panel);
     _syncBodyHeight(panel);
+    _scheduleAutoSwipe();
   }
 
   // ── Position persistence ──────────────────────────────────────────────────
@@ -3125,9 +4305,15 @@
 
     if (e.data.type === MSG_HISTORY_LOADED) {
       history = _mergeHistory(history, e.data.history);
+      autoSwipeState.logs = _autoSwipeLogsFromHistory(history);
       diagnostics.historyStorage = "extension";
       _saveHistory();
       renderPanel();
+      window.setTimeout(() => {
+        _requestVisualTraining();
+        const panel = document.getElementById(PANEL_ID);
+        if (panel) _renderAutoSwipePanel(panel);
+      }, 500);
     } else if (e.data.type === MSG_HISTORY_SAVED) {
       diagnostics.historyStorage = "extension";
       diagnostics.historySavedAt = Date.now();
@@ -3180,6 +4366,7 @@
       if (panel) _renderHistoryPanel(panel);
     } else if (e.data.type === MSG_HISTORY_MIGRATED) {
       history = _normalizeHistory(e.data.history);
+      _invalidateAIModel();
       _saveObject(localStorage, STORAGE_HISTORY, history);
       const panel = document.getElementById(PANEL_ID);
       if (panel) _renderHistoryPanel(panel);
@@ -3205,7 +4392,50 @@
       };
       const panel = document.getElementById(PANEL_ID);
       if (panel) _updateCacheStatus(panel);
+    } else if (e.data.type === MSG_VISUAL_PROGRESS) {
+      if (e.data.requestId !== visualTrainingState.requestId) return;
+      visualTrainingState.active = true;
+      visualTrainingState.done = Number(e.data.done || 0);
+      visualTrainingState.total = Number(e.data.total || visualTrainingState.total || 0);
+      visualTrainingState.failed = Number(e.data.failed || 0);
+      visualTrainingState.errors = (Array.isArray(e.data.errors) ? e.data.errors : [])
+        .map((value) => String(value || "").replace(/\s+/g, " ").trim().slice(0, 240))
+        .filter(Boolean)
+        .slice(0, 5);
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) _renderAutoSwipePanel(panel);
+    } else if (e.data.type === MSG_VISUAL_RESULTS) {
+      if (e.data.requestId !== visualTrainingState.requestId) return;
+      const finalVisualBatch = e.data.partial !== true;
+      _mergeVisualResults(
+        e.data.results,
+        false,
+        finalVisualBatch || autoSwipeState.enabled,
+      );
+      visualTrainingState.total = Number(e.data.total || visualTrainingState.total || 0);
+      visualTrainingState.failed = Number(e.data.failed || 0);
+      visualTrainingState.errors = (Array.isArray(e.data.errors) ? e.data.errors : [])
+        .map((value) => String(value || "").replace(/\s+/g, " ").trim().slice(0, 240))
+        .filter(Boolean)
+        .slice(0, 5);
+      visualTrainingState.active = e.data.partial === true;
+      if (!visualTrainingState.active) {
+        visualTrainingState.done = visualTrainingState.total;
+        _saveHistory();
+        window.setTimeout(_requestVisualTraining, 0);
+      }
+      const panel = document.getElementById(PANEL_ID);
+      if (panel) {
+        if (finalVisualBatch || autoSwipeState.enabled) renderPanel();
+        else _renderAutoSwipePanel(panel);
+      }
+      if (autoSwipeState.enabled) _scheduleAutoSwipe();
     }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" && autoSwipeState.enabled)
+      _stopAutoSwipe("Stopped: Bumble tab was hidden");
   });
 
   // ── Version / icon update ─────────────────────────────────────────────────
@@ -3295,6 +4525,39 @@
         },
         get activeTab() {
           return activeTab;
+        },
+        ai: {
+          get model() {
+            const model = _getAIModel();
+            return {
+              ready: model.ready,
+              counts: model.counts,
+              minimums: model.minimums,
+              reliability: model.reliability,
+              vocabularySize: model.vocabularySize,
+              visual: model.visual,
+            };
+          },
+          predict(profile = orderedProfiles()[0]) {
+            return _aiPrediction(profile || {});
+          },
+          start() {
+            _startAutoSwipe();
+          },
+          stop() {
+            _stopAutoSwipe("Stopped from console");
+          },
+          get state() {
+            return {
+              enabled: autoSwipeState.enabled,
+              actions: autoSwipeState.actions,
+              status: autoSwipeState.status,
+              logs: autoSwipeState.logs.map((entry) => ({ ...entry })),
+              pending: autoSwipeState.pending
+                ? { ...autoSwipeState.pending, prediction: undefined }
+                : null,
+            };
+          },
         },
       };
       renderPanel();

@@ -27,10 +27,16 @@
   const CACHE_RESOLVED = '__beespy_cache_resolved__';
   const HISTORY_MIGRATED = '__beespy_history_migrated__';
   const CACHE_STATUS = '__beespy_cache_status__';
+  const VISUAL_TRAIN = '__beespy_visual_train__';
+  const VISUAL_PROGRESS = '__beespy_visual_progress__';
+  const VISUAL_RESULTS = '__beespy_visual_results__';
+  const TRUSTED_CLICK_REQUEST = '__beespy_trusted_click_request__';
+  const TRUSTED_CLICK_RESULT = '__beespy_trusted_click_result__';
   const CACHE_REF = 'beespy-cache:';
 
   const encoder = new TextEncoder();
   const warmedPhotoKeys = new Set();
+  let visualTrainingQueue = Promise.resolve();
 
   function post(type, payload = {}) {
     window.postMessage({ type, ...payload }, '*');
@@ -323,6 +329,186 @@
         `Background: ${backgroundError}; direct fallback: ${fallbackError}`,
       );
     }
+  }
+
+  function blankPhotoDiagnostics() {
+    return {
+      backgroundAttempts: 0,
+      backgroundSucceeded: 0,
+      backgroundFailed: 0,
+      cacheHits: 0,
+      backgroundNetworkFetched: 0,
+      directFallbackAttempts: 0,
+      directFallbackSucceeded: 0,
+      directFallbackFailed: 0,
+      localDataAttempts: 0,
+      localDataSucceeded: 0,
+      localDataFailed: 0,
+    };
+  }
+
+  function allowedVisualPhoto(value) {
+    const text = String(value || '').trim();
+    if (!text || text.length > 28 * 1024 * 1024) return false;
+    if (text.startsWith(CACHE_REF) || text.startsWith('data:image/')) return true;
+    try {
+      const url = new URL(text.startsWith('//') ? `https:${text}` : text);
+      const host = url.hostname.toLowerCase();
+      return (
+        url.protocol === 'https:' &&
+        (host === 'bumbcdn.com' ||
+          host.endsWith('.bumbcdn.com') ||
+          host === 'bumble.com' ||
+          host.endsWith('.bumble.com'))
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function decodedPictureDescriptor(loaded) {
+    if (!globalThis.BeeSpyVisual?.descriptorFromRgba)
+      throw new Error('Visual descriptor module is unavailable');
+    if (!globalThis.BeeSpyFaceDetector?.detect)
+      throw new Error('Local face detector is unavailable');
+    const blob = new Blob([loaded.data], {
+      type: loaded.contentType || 'image/jpeg',
+    });
+    let source;
+    let objectUrl = '';
+    try {
+      if (typeof createImageBitmap === 'function') {
+        source = await createImageBitmap(blob);
+      } else {
+        objectUrl = URL.createObjectURL(blob);
+        source = await new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = () => reject(new Error('Picture could not be decoded'));
+          image.src = objectUrl;
+        });
+      }
+      const sourceWidth = Number(source.width || source.naturalWidth || 0);
+      const sourceHeight = Number(source.height || source.naturalHeight || 0);
+      if (!sourceWidth || !sourceHeight) throw new Error('Picture has no dimensions');
+      const face = await globalThis.BeeSpyFaceDetector.detect(source);
+      if (!face) throw new Error('No clear face detected');
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const context = canvas.getContext('2d', {
+        alpha: false,
+        willReadFrequently: true,
+      });
+      if (!context) throw new Error('Picture canvas is unavailable');
+      context.drawImage(
+        source,
+        face.sourceX,
+        face.sourceY,
+        face.sourceWidth,
+        face.sourceHeight,
+        0,
+        0,
+        64,
+        64,
+      );
+      const pixels = context.getImageData(0, 0, 64, 64);
+      return {
+        vector: globalThis.BeeSpyVisual.descriptorFromRgba(
+          pixels.data,
+          pixels.width,
+          pixels.height,
+        ),
+        confidence: Number(face.confidence) || 0,
+      };
+    } finally {
+      if (typeof source?.close === 'function') source.close();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  async function visualDescriptorForJob(job) {
+    const photos = (Array.isArray(job?.photos) ? job.photos : [])
+      .filter(allowedVisualPhoto)
+      .slice(0, 2);
+    if (!photos.length) throw new Error('No permitted pictures');
+    const descriptors = [];
+    const errors = [];
+    for (const photo of photos) {
+      try {
+        const loaded = await loadPhoto(photo, blankPhotoDiagnostics());
+        descriptors.push(await decodedPictureDescriptor(loaded));
+      } catch (error) {
+        errors.push(String(error?.message || error || 'Picture analysis failed'));
+      }
+    }
+    const vector = globalThis.BeeSpyVisual?.averageDescriptors(
+      descriptors.map((descriptor) => descriptor.vector),
+    );
+    if (!vector) throw new Error(errors[0] || 'Pictures could not be analyzed');
+    return {
+      jobKey: String(job.jobKey || '').slice(0, 240),
+      historyId: String(job.historyId || '').slice(0, 240),
+      userId: String(job.userId || '').slice(0, 240),
+      visualFeatures: {
+        version: globalThis.BeeSpyVisual.VERSION,
+        vector,
+        photoCount: descriptors.length,
+        faceOnly: true,
+        detectorVersion: globalThis.BeeSpyFaceDetector.VERSION,
+        averageFaceConfidence:
+          descriptors.reduce((sum, descriptor) => sum + descriptor.confidence, 0) /
+          descriptors.length,
+      },
+    };
+  }
+
+  async function trainVisualJobs(message) {
+    const requestId = String(message?.requestId || '').slice(0, 120);
+    const jobs = (Array.isArray(message?.jobs) ? message.jobs : []).slice(0, 500);
+    const batch = [];
+    let failed = 0;
+    const errors = [];
+    for (let index = 0; index < jobs.length; index++) {
+      try {
+        batch.push(await visualDescriptorForJob(jobs[index]));
+      } catch (error) {
+        failed++;
+        const message = String(error?.message || error || 'Face analysis failed')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 240);
+        if (message && !errors.includes(message) && errors.length < 5)
+          errors.push(message);
+      }
+      if (index === jobs.length - 1 || index % 5 === 4) {
+        post(VISUAL_PROGRESS, {
+          requestId,
+          done: index + 1,
+          total: jobs.length,
+          failed,
+          errors,
+        });
+      }
+      if (batch.length >= 25) {
+        post(VISUAL_RESULTS, {
+          requestId,
+          results: batch.splice(0),
+          total: jobs.length,
+          failed,
+          errors,
+          partial: true,
+        });
+      }
+    }
+    post(VISUAL_RESULTS, {
+      requestId,
+      results: batch,
+      total: jobs.length,
+      failed,
+      errors,
+      partial: false,
+    });
   }
 
   function dataUrlParts(value) {
@@ -1129,6 +1315,57 @@
           refreshCacheStats();
         })
         .catch(error => post(ERROR, { message: error?.message || 'Photo cache clear failed' }));
+    } else if (msg.type === VISUAL_TRAIN) {
+      visualTrainingQueue = visualTrainingQueue
+        .then(() => trainVisualJobs(msg))
+        .catch(error =>
+          post(VISUAL_RESULTS, {
+            requestId: String(msg.requestId || ''),
+            results: [],
+            total: Array.isArray(msg.jobs) ? msg.jobs.length : 0,
+            failed: Array.isArray(msg.jobs) ? msg.jobs.length : 0,
+            message: error?.message || 'Picture training failed',
+          }),
+        );
+    } else if (msg.type === TRUSTED_CLICK_REQUEST) {
+      const requestId = String(msg.requestId || '');
+      const x = Number(msg.x);
+      const y = Number(msg.y);
+      if (
+        !requestId ||
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        x < 0 ||
+        y < 0 ||
+        x > window.innerWidth ||
+        y > window.innerHeight
+      ) {
+        post(TRUSTED_CLICK_RESULT, {
+          requestId,
+          ok: false,
+          message: 'Trusted click coordinates were invalid',
+        });
+        return;
+      }
+      chrome.runtime.sendMessage(
+        {
+          type: TRUSTED_CLICK_REQUEST,
+          requestId,
+          x,
+          y,
+        },
+        response => {
+          const error = chrome.runtime.lastError;
+          post(TRUSTED_CLICK_RESULT, {
+            requestId,
+            ok: !error && response?.ok === true,
+            message:
+              error?.message ||
+              response?.message ||
+              (response?.ok ? '' : 'Trusted click failed'),
+          });
+        },
+      );
     } else if (msg.type === EXPORT) {
       const history = Array.isArray(msg.history) ? msg.history : [];
       const format = ['zip', 'photos', 'json', 'csv'].includes(msg.format)

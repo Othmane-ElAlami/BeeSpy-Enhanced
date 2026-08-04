@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BeeSpy visual pipeline harness</title>
+  <script>
+    window.BeeSpyFaceDetector = {
+      VERSION: "test-face-detector",
+      async detect(source) {
+        const width = Number(source.width || source.naturalWidth);
+        const height = Number(source.height || source.naturalHeight);
+        const side = Math.min(width, height) / 2;
+        return {
+          sourceX: (width - side) / 2,
+          sourceY: (height - side) / 2,
+          sourceWidth: side,
+          sourceHeight: side,
+          confidence: 0.95,
+          faceCount: 1,
+        };
+      },
+    };
+    window.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(_message, callback) {
+          callback({ ok: false, message: "Network worker is intentionally disabled in this harness" });
+        },
+      },
+      storage: {
+        local: {
+          get(defaults, callback) { callback(defaults); },
+          set(_value, callback) { callback?.(); },
+        },
+      },
+    };
+  </script>
+  <script src="/visual-model.js"></script>
+  <script src="/history-storage.js"></script>
+</head>
+<body>
+  <h1>BeeSpy visual pipeline harness</h1>
+  <output id="result">Waiting</output>
+  <script>
+    function picture(red, green, blue) {
+      const canvas = document.createElement("canvas");
+      canvas.width = 80;
+      canvas.height = 120;
+      const context = canvas.getContext("2d");
+      context.fillStyle = `rgb(${red}, ${green}, ${blue})`;
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "white";
+      context.fillRect(20, 35, 40, 50);
+      return canvas.toDataURL("image/png");
+    }
+
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || event.data?.type !== "__beespy_visual_results__") return;
+      if (event.data.partial) return;
+      const descriptor = event.data.results?.[0]?.visualFeatures;
+      const valid = window.BeeSpyVisual.validDescriptor(descriptor);
+      document.querySelector("#result").textContent = valid && descriptor.faceOnly && descriptor.detectorVersion === "test-face-detector"
+        ? `PASS · ${descriptor.vector.length} values · ${descriptor.photoCount} faces`
+        : `FAIL · ${event.data.message || event.data.failed || "invalid descriptor"}`;
+    });
+
+    window.postMessage({
+      type: "__beespy_visual_train__",
+      requestId: "visual-harness",
+      jobs: [{
+        jobKey: "queue:test",
+        userId: "test",
+        photos: [picture(220, 80, 45), picture(40, 90, 220)],
+      }],
+    }, "*");
+  </script>
+</body>
+</html>

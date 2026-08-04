@@ -1,11 +1,14 @@
 {
   "manifest_version": 3,
   "name": "BeeSpy",
-  "version": "1.4.1",
+  "version": "1.6.0",
   "description": "See what Bumble hides. Swipe smarter.",
-  "permissions": ["storage", "unlimitedStorage"],
+  "permissions": ["storage", "unlimitedStorage", "debugger"],
   "background": {
     "service_worker": "export-worker.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
   "host_permissions": [
     "*://*.bumble.com/*",
@@ -15,7 +18,12 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["icons/*.png"],
+      "resources": [
+        "icons/*.png",
+        "vendor/mediapipe/vision_bundle.mjs",
+        "vendor/mediapipe/wasm/*",
+        "vendor/mediapipe/blaze_face_short_range.tflite"
+      ],
       "matches":   ["*://*.bumble.com/*", "*://bumble.com/*"]
     }
   ],
@@ -27,14 +35,14 @@
   "content_scripts": [
     {
       "matches":         ["*://*.bumble.com/*", "*://bumble.com/*", "*://www.bumble.com/*"],
-      "js":              ["content.js"],
+      "js":              ["ai-model.js", "content.js"],
       "css":             ["styles.css"],
       "run_at":          "document_start",
       "world":           "MAIN"
     },
     {
       "matches":         ["*://*.bumble.com/*", "*://bumble.com/*", "*://www.bumble.com/*"],
-      "js":              ["history-storage.js"],
+      "js":              ["face-detector.js", "visual-model.js", "history-storage.js"],
       "run_at":          "document_start"
     },
     {
